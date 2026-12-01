@@ -60,7 +60,13 @@ defaults:
   # like a key given on the command line.
   ssh_key_file: /opt/vmctl/secrets/guest_ssh_key.pub
 
-protected_vms: []
+protected_vms:
+  - router
+  - dns
+  - backup
+  - vcenter
+  - openclaw
+  - moltis
 
 security:
   allow_direct_esxi: false

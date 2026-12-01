@@ -79,7 +79,7 @@ selected template, not from here.
 
 ### `protected_vms`
 
-The names `vmctl delete` refuses to delete. The installer example defaults to an empty list: no VM names are protected until the operator explicitly adds critical names.
+The names `vmctl delete` refuses to delete. The installer example includes `router`, `dns`, `backup`, `vcenter`, `openclaw` and `moltis`; adjust the list to match the infrastructure. `hermes` is not a required or special VM name.
 
 ### `security`
 

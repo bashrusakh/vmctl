@@ -78,7 +78,7 @@ validate_env_common() {
   default_var MAX_VMS_TOTAL "20"
   default_var MAX_VMS_PER_REQUEST "1"
 
-  default_var PROTECTED_VMS ""
+  default_var PROTECTED_VMS "router,dns,backup,vcenter,openclaw,moltis"
   default_var GOVC_INSECURE "1"
   default_var VM_DISK_FORMAT "thin"
   default_var DRY_RUN "0"
