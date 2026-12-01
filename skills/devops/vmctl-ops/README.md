@@ -17,6 +17,12 @@ procedure.
 - the cleanup of the test VM (delete and purge)
 - the check for residual state, and the recovery when there is any
 
+The smoke test creates a fresh guest-login keypair in a private temporary
+directory owned by the runtime user. It keeps the private half through
+`vmctl create`'s SSH readiness check, removes the key material when `create`
+exits on success or failure, and does not reuse the ESXi/helper keypair. The
+executable commands are in [SKILL.md](./SKILL.md).
+
 It does not install `vmctl`, does not manage the accounts or the roles of
 the ESXi host, and does not provision VMs with names that are not test
 names.

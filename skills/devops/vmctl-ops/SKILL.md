@@ -82,7 +82,7 @@ sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl mode
 
 **Prerequisites:** `vmctl` is installed and its configuration, secrets and
 state are deployed; the ESXi/helper credentials are configured; the runtime
-user can read them.
+user can read them and can run `ssh-keygen`.
 
 ## The procedure
 
@@ -119,32 +119,60 @@ failed strict check makes the command exit with the status `2`.
 
 ### 2. Smoke test
 
-Create one test VM. The defaults of the configuration supply the CPU, the
-memory, the disk size, the guest user and the guest-login key, so the
-command needs only a name and a template:
+Create one test VM. The configuration supplies the CPU, memory, disk size and
+guest user on current installations. This test generates its own guest-login
+keypair: `--ssh-key-file` takes the public key, and `vmctl` finds the matching
+private key beside it by removing `.pub`. `vmctl create` runs the SSH
+readiness check before it returns, so generate the key and run `create` in the
+same shell block. The temporary directory is owned by `vmctl-runner` and is
+removed when the block exits, whether `create` succeeds or fails. This guest
+keypair is separate from the ESXi/helper keypair.
 
 ```bash
-sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl create \
-  --name vmctl-test-smoke-<timestamp> \
-  --template <template>
+sudo -u vmctl-runner -H bash -s -- \
+  'vmctl-test-smoke-<timestamp>' '<template>' <<'BASH'
+set -eu
+if [ "$#" -ne 2 ] && [ "$#" -ne 6 ]; then
+  printf 'expected name, template, and optionally cpu ram-mb disk-gb guest-user\n' >&2
+  exit 2
+fi
+
+vm_name=$1
+template=$2
+umask 077
+key_dir=$(mktemp -d)
+trap 'rm -rf -- "$key_dir"' EXIT
+chmod 700 "$key_dir"
+ssh-keygen -q -t ed25519 -N '' -f "$key_dir/vmctl_test_key"
+chmod 600 "$key_dir/vmctl_test_key"
+
+if [ "$#" -eq 2 ]; then
+  /opt/vmctl/bin/vmctl create \
+    --name "$vm_name" \
+    --template "$template" \
+    --ssh-key-file "$key_dir/vmctl_test_key.pub"
+else
+  cpu=$3
+  ram_mb=$4
+  disk_gb=$5
+  guest_user=$6
+  /opt/vmctl/bin/vmctl create \
+    --name "$vm_name" \
+    --template "$template" \
+    --cpu "$cpu" \
+    --ram-mb "$ram_mb" \
+    --disk-gb "$disk_gb" \
+    --user "$guest_user" \
+    --ssh-key-file "$key_dir/vmctl_test_key.pub"
+fi
+BASH
 ```
 
-The template has to be one the configuration of the installation knows. If
-the configuration carries no defaults — an installation of an earlier
-release — every value has to be given explicitly instead, and a keypair of
-its own has to be readable by the runtime user, with its private half at
-`0600`:
-
-```bash
-sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl create \
-  --name vmctl-test-smoke-<timestamp> \
-  --template <template> \
-  --cpu 2 \
-  --ram-mb 4096 \
-  --disk-gb 40 \
-  --user vmctl \
-  --ssh-key-file /path/to/readable/by/vmctl-runner/test_key.pub
-```
+Use a template known to the installation. For an earlier configuration
+without create defaults, append the CPU, RAM in MiB, disk size in GiB and
+guest user after `<template>` in the `bash -s --` arguments. For example,
+append `2 4096 40 vmctl` to the command above, or substitute values suitable
+for that installation. The same temporary keypair is used in either form.
 
 ### 3. Status
 
