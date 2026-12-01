@@ -1,0 +1,70 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest (python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The supported range: the minimum the program declares (3.15, the
+        # latest stable release of Python) up to the current stable release.
+        python-version: ["3.15", "3.15.2"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # The pinned PyYAML ships a wheel for every interpreter of this
+          # matrix, from 3.15 to 3.15.2, so the install never builds it from
+          # the source.
+          python -m pip install -r requirements-dev.txt
+
+      # The ESXi helper runs under /bin/sh on the host, where /bin/sh is
+      # busybox ash. The helper conformance tests need a POSIX-only shell to
+      # prove that the deployed helper does not rely on bash behaviour;
+      # without one they fall back to /bin/sh, which is bash on the runner.
+      - name: Install POSIX shells for helper conformance checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dash busybox-static openssh-client
+          command -v dash
+          command -v busybox
+          command -v ssh-keygen
+
+      # The suite runs against a temporary sandbox and needs no ESXi host,
+      # credentials or network access. Tests marked `integration` are skipped
+      # unless VMCTL_RUN_INTEGRATION=1 is set. VMCTL_REQUIRE_POSIX_SHELL=1
+      # turns a missing POSIX shell from a skip into a failure, so the
+      # conformance check cannot be silently skipped here.
+      - name: Run test suite
+        env:
+          VMCTL_REQUIRE_POSIX_SHELL: "1"
+        run: python -m pytest -rs
+
+      # The shell ESXi actually uses is busybox ash, so the suite runs under
+      # it as well: the run above proves the helper is POSIX-only under dash,
+      # this one proves that it works under the shell of the host. Without
+      # this run the ESXi-faithful conformance check is never exercised.
+      - name: Run test suite under busybox ash
+        env:
+          VMCTL_REQUIRE_POSIX_SHELL: "1"
+          VMCTL_HELPER_SHELL: "busybox"
+        run: python -m pytest -rs

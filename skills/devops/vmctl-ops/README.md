@@ -1,118 +1,79 @@
 # vmctl-ops
 
-`vmctl-ops` is a post-install operational skill for Hermes Agent.
+`vmctl-ops` is a post-install operational skill for an agent. It tells the
+agent what to do **after `vmctl` is already installed**: run the health
+gate, run one safe smoke lifecycle cycle, clean the test artifacts up and
+report the result.
 
-It tells the agent exactly what to do **after `vmctl` is already installed**:
-- run mandatory health checks,
-- execute a safe smoke VM lifecycle test,
-- clean up test artifacts correctly,
-- recover state drift if needed,
-- report concise operator-ready status.
+The execution contract — the runtime context, the safety constraints, the
+procedure and the report format — is in **[SKILL.md](./SKILL.md)**. This
+page is the publication and installation page; it does not repeat the
+procedure.
 
----
+## What it covers
 
-## Why this skill exists
+- the health gate (`mode`, `preflight`, `doctor`, `list --all`)
+- a smoke create/status cycle on a test VM
+- the cleanup of the test VM (delete and purge)
+- the check for residual state, and the recovery when there is any
 
-Without a dedicated post-install playbook, agents tend to:
-- skip prerequisite checks,
-- improvise risky commands,
-- leave stale test VMs/state behind,
-- misuse `purge` by VM name instead of deleted tombstone name.
+It does not install `vmctl`, does not manage the accounts or the roles of
+the ESXi host, and does not provision VMs with names that are not test
+names.
 
-This skill standardizes a deterministic, safe flow for immediate validation of a `vmctl` environment.
+## Installation source
 
----
+- Repository: <https://github.com/bashrusakh/vmctl>
+- Latest release page: <https://github.com/bashrusakh/vmctl/releases/latest>
 
-## Scope
+Use the release page above to avoid hardcoding a tag.
 
-### In scope
-- `vmctl mode`
-- `vmctl preflight`
-- `vmctl doctor`
-- `vmctl list --all`
-- smoke `create` / `status`
-- cleanup `delete --force` + `purge <deleted_name>`
-- `recover --dry-run` / `recover --apply`
+## Install the skill
 
-### Out of scope
-- Installing `vmctl` itself (bootstrap)
-- Host account/role management on ESXi
-- Production provisioning with non-test VM names
-
-If `vmctl` is missing, the skill requires the agent to stop and redirect operator to install docs.
-
----
-
-## Safety model
-
-- Uses the installer-managed runtime context for authoritative checks on hardened installs.
-- Canonical validation path:
-  ```bash
-  sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl <subcommand>
-  ```
-- Plain `vmctl ...` is only acceptable when it resolves to the installed wrapper/shim that already executes as `vmctl-runner`.
-- Enforces test-only naming (`vmctl-test-*`).
-- Requires cleanup unless operator explicitly asks to keep test VM.
-
----
-
-## Typical workflow
-
-1. Health gate (`mode`, `preflight`, `doctor`, `list --all`) via `vmctl-runner` runtime context
-2. Smoke create/status on a test VM
-3. Delete and purge test resources
-4. Optional recover pass for residual drift
-5. Structured short status report
-
----
-
-## Prerequisites
-
-- `vmctl` already installed and callable in PATH
-- vmctl config/secrets already deployed
-- ESXi/helper credentials already configured
-- Access to `/opt/hermes-vmctl` state directory (for tombstone lookup)
-- On hardened installs, either:
-  - `vmctl` resolves to the installed wrapper/shim that executes as `vmctl-runner`, or
-  - the operator can run `sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl ...`
-
----
-
-## Installation source (for operators)
-
-- Repository: https://github.com/bashrusakh/vmctl
-- Latest release page: https://github.com/bashrusakh/vmctl/releases/latest
-
----
-
-## Install this skill in Hermes
-
-Recommended (pinned to a reviewed commit):
+Recommended, pinned to a reviewed commit:
 
 ```bash
 hermes skills install https://raw.githubusercontent.com/bashrusakh/vmctl/13f3833098d1e79c6fad26e85f9efe3c38fa59e3/skills/devops/vmctl-ops/SKILL.md
 ```
 
-Alternative (pin to a release tag after review):
+Alternative, pinned to a release tag after review:
 
 ```bash
-hermes skills install https://raw.githubusercontent.com/bashrusakh/vmctl/v0.1.4/skills/devops/vmctl-ops/SKILL.md
+hermes skills install https://raw.githubusercontent.com/bashrusakh/vmctl/v0.1.6/skills/devops/vmctl-ops/SKILL.md
 ```
 
-Avoid `--yes` unless the exact URL content has already been reviewed and approved.
+Avoid `--yes` unless the exact URL content has already been reviewed and
+approved.
 
----
+### Which release, and what it enforces
 
-## Use in session
+The published tags are `v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.1.4` and `v0.1.6`.
+The release-tag example above points at **`v0.1.6`**, the latest published
+release and the one the repository README and the bootstrap guide point at.
 
-- Load explicitly: `/skill vmctl-ops`
+**Compatibility boundary:** the skill of `v0.1.6` — and the pinned commit
+above, which is an ancestor of it — runs the **health gate** in the
+`vmctl-runner` runtime context, but its create/status/delete/purge/recover
+phases still use a bare `vmctl`. The rule of the current file extends the
+runtime context to the lifecycle commands as well, and it ships with the
+next release. Until that release is published, install the skill from a
+reviewed commit of `main` if the lifecycle phases have to run in the runtime
+context:
+
+```bash
+hermes skills install https://raw.githubusercontent.com/bashrusakh/vmctl/main/skills/devops/vmctl-ops/SKILL.md
+```
+
+`main` moves, so review the content before approving it.
+
+## Use it in a session
+
+- Load it explicitly: `/skill vmctl-ops`
 - Or ask naturally: "run post-install smoke for vmctl"
-
-The skill’s execution contract and exact commands are defined in `SKILL.md`.
-
----
 
 ## Files
 
-- `SKILL.md` — executable skill instructions for Hermes Agent
-- `README.md` — human-facing publication overview (this file)
+- [`SKILL.md`](./SKILL.md) — the executable skill instructions: the scope, the
+  safety constraints, the runtime context, the procedure and the report
+  format
+- `README.md` — this publication and installation page
