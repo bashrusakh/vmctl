@@ -1,4 +1,19 @@
-# vmctl — Bugfix List (Test Phase)
+# vmctl — Integration & Test Log (test phase)
+
+> **Audience: engineers, not operators.**
+>
+> This file is the chronological record of the integration and the testing of
+> the tool on one real ESXi environment during the test phase: the
+> implementation fixes, the findings that belong to that environment, the
+> observations of the tests and the recommendations that were left open. It
+> is engineering history, kept as the technical record it is.
+>
+> It is **not** operator documentation and **not** a statement about the
+> current release: the "validation status" section below describes the code
+> of that point in time, and it has to be revalidated before it is read as a
+> property of a release. The operator documentation is the
+> [README](../README.md), the [Installation Guide](../README.bootstrap.md)
+> and the [Changelog](../CHANGELOG.md).
 
 Period: from the start of integration testing on the real ESXi environment.
 
@@ -75,8 +90,10 @@ Period: from the start of integration testing on the real ESXi environment.
 
 ## 6) Install/ops hardening
 
-- Added PyYAML sanity-check in install flow: `python3 -c "import yaml"`
-- ESXi bootstrap parameters are passed through temporary env file (`/tmp/vmctl-bootstrap.env`), not inline with sensitive values
+- Added PyYAML sanity-check in install flow, run **as the runtime user**
+  (`sudo -u "$VMCTL_USER" python3 -c 'import yaml'`): a dependency that only
+  root can import is of no use to the runtime that starts the tool
+- ESXi bootstrap parameters are passed through a temporary env file in a private, randomly named directory (mode `0600`), not inline with sensitive values
 - Tightened permissions:
   - `/opt/hermes-vmctl` = `750`
   - `/opt/hermes-vmctl/secrets` = `700`
@@ -96,6 +113,11 @@ Period: from the start of integration testing on the real ESXi environment.
 - SSH `Permission denied` despite guestinfo marker -> resolved by enabling VMware datasource in template.
 
 ## 8) Validation status after fixes
+
+This is the status of the code at that point of the test phase, on that
+environment. It is a historical result and not a guarantee about the current
+release: revalidate it with `vmctl preflight`, `vmctl doctor` and the
+post-install gate of `skills/devops/vmctl-ops/SKILL.md`.
 
 - `preflight`: green
 - `doctor`: green + datasource hint check

@@ -19,6 +19,19 @@ templates:
     path: /vmfs/volumes/datastore1/_templates/template_alma10_cert
     vmx: template_alma10_cert.vmx
     disk: template_alma10_cert.vmdk
+    # The virtual capacity of the template disk, in GiB (1024^3) - the unit of
+    # --disk-gb and of the -X option of vmkfstools. A request below this size
+    # is refused before the VM is created; the capacity is read from the VMDK
+    # descriptor of the template disk, and this declared capacity is the
+    # fallback that is used when that descriptor cannot be read.
+    disk_gb: 40
+    # The resources of the VMs that are created from this template. They are
+    # the fallback of --cpu, --ram-mb and --disk-gb, so that a create needs
+    # only the name and the template. An explicit flag always wins.
+    defaults:
+      cpu: 2
+      ram_mb: 4096
+      disk_gb: 40
     guest_os: rhel9-64
     cpu_hot_add: true
     memory_hot_add: true
@@ -34,6 +47,18 @@ limits:
   max_disk_gb: 300
   max_vms_total: 20
   max_vms_per_request: 1
+
+# The defaults of the access parameters of a create. They are the fallback
+# of --user and of --ssh-key-file; the resources of the VM come from the
+# selected template.
+defaults:
+  # The guest user cloud-init creates in the new VM.
+  user: vmctl
+  # The guest-login keypair of the new VM: the PUBLIC key file. The matching
+  # private key is the same path without a trailing ".pub"; it must exist, be
+  # readable and have 0600 permissions. A default key is validated exactly
+  # like a key given on the command line.
+  ssh_key_file: /opt/hermes-vmctl/secrets/guest_ssh_key.pub
 
 protected_vms:
   - hermes

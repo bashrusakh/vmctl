@@ -149,6 +149,12 @@ for name, item in data.items():
 PY
 }
 
+# The source address of the vmctl host that reaches the ESXi host.
+#
+# It is written into the `from=` restriction of the authorized_keys of the
+# ESXi helper account, so that the helper accepts the calls of this host
+# only. The name of the variable is the one of the full-stack installation;
+# the value is the address of whichever host vmctl runs on.
 detect_hermes_ip() {
   if [ -n "${HERMES_IP:-}" ]; then
     return 0

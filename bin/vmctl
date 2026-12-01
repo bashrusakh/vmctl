@@ -16,11 +16,60 @@ from subprocess import CompletedProcess
 from legacy_direct_esxi import run_ssh
 import sys
 import tempfile
+import textwrap
 import uuid
 import urllib.parse
 from contextlib import contextmanager
 
-import yaml
+# --- the supported Python version --------------------------------------------
+#
+# The minimum version of the interpreter the tool runs on. The project
+# targets the latest stable release of Python, so the baseline is that
+# release and not the version the syntax of this file happens to need: the
+# annotations of the functions below - `bytes | None` and `list[str]` - are
+# evaluated when the module is loaded, because the evaluation of the
+# annotations is not postponed, and the union operator of the type system
+# arrived in 3.10.
+#
+# The check runs when the module is loaded, before anything else: on an
+# interpreter that is too old the module would otherwise stop with a
+# `TypeError` from the first annotation it reaches, which says nothing about
+# what the operator has to do.
+#
+# The constant is the single place in the code that names the minimum. The
+# installer reads it from here, so that the installer and the tool cannot
+# disagree about the version they support.
+MIN_PYTHON_VERSION = (3, 15)
+MIN_PYTHON_VERSION_TEXT = '3.15'
+
+
+def require_supported_python(version_info=None):
+    """Stop with a clear message when the interpreter is older than the baseline.
+
+    `version_info` is the version to check; it defaults to the version of the
+    running interpreter. The check compares the major and the minor version
+    only, so a patch release never matters.
+    """
+    if version_info is None:
+        version_info = sys.version_info
+    if tuple(version_info[:2]) >= MIN_PYTHON_VERSION:
+        return
+    running = '.'.join(str(part) for part in version_info[:3])
+    sys.stderr.write(
+        'vmctl: Python {required} or newer is required, but this interpreter '
+        'is {running} ({executable}); install Python {required} or newer and '
+        'run vmctl with it\n'.format(
+            required=MIN_PYTHON_VERSION_TEXT,
+            running=running,
+            executable=sys.executable or 'unknown',
+        )
+    )
+    raise SystemExit(1)
+
+
+require_supported_python()
+
+import yaml  # noqa: E402  (after the version check: the check has to come first)
 
 BASE = pathlib.Path('/opt/hermes-vmctl')
 CFG_PATH = BASE / 'config' / 'vmctl.yaml'
@@ -31,10 +80,28 @@ LOCKS = BASE / 'locks'
 AUDIT = BASE / 'logs' / 'audit.log'
 VERSION = '0.1.6'
 
-VM_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$')
+VM_RE = re.compile(r'\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}\Z')
 HOST_LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+HOST_LABEL_RE = re.compile(r'\A' + HOST_LABEL + r'\Z')
 HOST_RE = re.compile(r'\A' + HOST_LABEL + r'(?:\.' + HOST_LABEL + r')*\Z')
 HOST_MAX_LEN = 253
+
+# Generated tombstone names (`<vm-name>-<YYYYMMDD-HHMMSS>`) are longer than a
+# VM name (up to 63 + 1 + 15 = 79 characters), so they get their own rule
+# instead of VM_RE. The accepted characters and the length limit mirror the
+# ESXi helper's `safe_deleted_name()`, which is the boundary that actually
+# moves the directory on the datastore.
+DELETED_NAME_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9._-]{0,90}\Z')
+DELETED_NAME_MAX_LEN = 91
+
+# The guest user a create falls back to when the configuration does not name
+# one. It is the account cloud-init creates in the new VM.
+DEFAULT_GUEST_USER = 'vmctl'
+
+# The name of the guest-login keypair the installer generates when the
+# installer environment does not name one. The file is the PUBLIC half; the
+# matching private half is the same path without a trailing ".pub".
+DEFAULT_GUEST_KEY_NAME = 'guest_ssh_key'
 
 
 def nowz():
@@ -42,25 +109,44 @@ def nowz():
 
 
 def load_config():
-    with open(CFG_PATH, 'r', encoding='utf-8') as f:
-        cfg = yaml.safe_load(f)
+    # A missing or a broken configuration file is an expected condition, not a
+    # defect of the tool: it is reported with the module's own error style
+    # (a RuntimeError with a short message) so the top level can print one
+    # line instead of a traceback.
+    try:
+        with open(CFG_PATH, 'r', encoding='utf-8') as f:
+            cfg = yaml.safe_load(f)
+    except FileNotFoundError:
+        raise RuntimeError(f'config not found: {CFG_PATH}') from None
+    except yaml.YAMLError as e:
+        raise RuntimeError(f'config is not valid YAML: {CFG_PATH}: {e}') from None
+    except OSError as e:
+        raise RuntimeError(f'config not readable: {CFG_PATH}: {e}') from None
     if not isinstance(cfg, dict):
         raise RuntimeError('config invalid')
     return cfg
 
 
-def load_env(path=SECRETS_PATH):
+def load_env(path=None):
+    # The default is resolved here, not in the signature, so that the path constant can be redirected.
+    if path is None:
+        path = SECRETS_PATH
     env = {}
-    with open(path, 'r', encoding='utf-8') as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith('#'):
-                continue
-            if line.startswith('export '):
-                line = line[len('export '):]
-            k, v = line.split('=', 1)
-            v = v.strip().strip('"').strip("'")
-            env[k.strip()] = v
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if line.startswith('export '):
+                    line = line[len('export '):]
+                k, v = line.split('=', 1)
+                v = v.strip().strip('"').strip("'")
+                env[k.strip()] = v
+    except FileNotFoundError:
+        raise RuntimeError(f'secrets file not found: {path}') from None
+    except OSError as e:
+        raise RuntimeError(f'secrets file not readable: {path}: {e}') from None
     return env
 
 
@@ -68,12 +154,18 @@ def _csv_value(s: str):
     return [x.strip() for x in (s or '').split(',') if x.strip()]
 
 
-def load_install_env(path=INSTALL_ENV_PATH):
+def load_install_env(path=None):
+    # The default is resolved here, not in the signature, so that the path constant can be redirected.
+    if path is None:
+        path = INSTALL_ENV_PATH
     p = pathlib.Path(path)
-    if not p.exists():
-        raise RuntimeError(f'install env not found: {path}')
     env = {}
-    lines = p.read_text(encoding='utf-8').splitlines()
+    try:
+        lines = p.read_text(encoding='utf-8').splitlines()
+    except FileNotFoundError:
+        raise RuntimeError(f'install env not found: {path}') from None
+    except OSError as e:
+        raise RuntimeError(f'install env not readable: {path}: {e}') from None
     i = 0
     while i < len(lines):
         raw = lines[i]
@@ -135,40 +227,112 @@ def render_cfg_from_install_env(ienv: dict):
             'max_vms_total': int(ienv.get('MAX_VMS_TOTAL', '20')),
             'max_vms_per_request': int(ienv.get('MAX_VMS_PER_REQUEST', '1')),
         },
+        # The defaults of the access parameters of a create. They are the
+        # fallback of `--user` and of `--ssh-key-file`; the resources of the
+        # VM come from the selected template.
+        'defaults': {
+            'user': ienv.get('GUEST_USER') or DEFAULT_GUEST_USER,
+            'ssh_key_file': (
+                ienv.get('GUEST_SSH_KEY_FILE')
+                or f"{ienv.get('APP_DIR', '/opt/hermes-vmctl')}/secrets/{DEFAULT_GUEST_KEY_NAME}.pub"
+            ),
+        },
         'protected_vms': _csv_value(ienv.get('PROTECTED_VMS', '')),
         'delete': {'deleted_dir': '_deleted'},
     }
 
 
+def _drift_sorted_values(values):
+    """Stable order of a generated list, so equal lists compare equal."""
+    return sorted(values, key=lambda v: json.dumps(v, sort_keys=True, default=str))
+
+
+def _drift_list_key(values):
+    """Order-insensitive comparison key of a generated list value.
+
+    A list that is absent is the same as an empty one; a value of another type
+    is never equal to a list.
+    """
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        return None
+    return sorted(json.dumps(v, sort_keys=True, default=str) for v in values)
+
+
+def _drift_display(value):
+    """Render a value for the drift detail."""
+    if isinstance(value, list):
+        return _drift_sorted_values(value)
+    return value
+
+
+def _drift_missing(expected_value, path, mismatches):
+    """Report a generated field the live configuration does not have."""
+    if expected_value is None:
+        # The installer generated no value for this field, so the live
+        # configuration does not have to have one either.
+        return
+    if isinstance(expected_value, dict):
+        for key, sub in expected_value.items():
+            _drift_missing(sub, f"{path}.{key}", mismatches)
+        return
+    if isinstance(expected_value, list):
+        # A generated list that is absent is the same as an empty one.
+        if expected_value:
+            mismatches.append(f"{path} cfg=None env={_drift_display(expected_value)!r}")
+        return
+    mismatches.append(f"{path} cfg=None env={expected_value!r}")
+
+
+def _drift_compare(cfg_value, expected_value, path, mismatches, root=False):
+    """Compare one generated value of the configuration with the live one."""
+    if isinstance(expected_value, dict):
+        live = cfg_value if isinstance(cfg_value, dict) else {}
+        _drift_compare_mapping(live, expected_value, path, mismatches, root)
+        return
+    if isinstance(expected_value, list):
+        live_key = _drift_list_key(cfg_value)
+        if live_key is None or live_key != _drift_list_key(expected_value):
+            mismatches.append(
+                f"{path} cfg={_drift_display(cfg_value)!r} env={_drift_display(expected_value)!r}"
+            )
+        return
+    if cfg_value != expected_value:
+        mismatches.append(f"{path} cfg={cfg_value!r} env={expected_value!r}")
+
+
+def _drift_compare_mapping(live, expected, path, mismatches, root=False):
+    """Compare one generated mapping of the configuration."""
+    # A mapping whose generated values are all mappings is a collection of
+    # installer-managed names (the datastores and the templates): its key set
+    # is part of the generated configuration.
+    managed_names = not root and all(isinstance(v, dict) for v in expected.values())
+    if managed_names:
+        live_keys = set(live)
+        expected_keys = set(expected)
+        if live_keys != expected_keys:
+            mismatches.append(f"{path} keys cfg={sorted(live_keys)} env={sorted(expected_keys)}")
+            for key in sorted(live_keys & expected_keys):
+                _drift_compare(live[key], expected[key], f"{path}.{key}", mismatches)
+            return
+    for key, expected_value in expected.items():
+        child = f"{path}.{key}" if path else key
+        if key in live:
+            _drift_compare(live[key], expected_value, child, mismatches)
+        else:
+            _drift_missing(expected_value, child, mismatches)
+
+
 def _drift_summary(cfg: dict, expected: dict):
+    """Compare the live configuration with the configuration the installer renders.
+
+    The comparison is driven by the rendered expected configuration: every field
+    the installer generates is compared, and the fields that only the live
+    configuration has (operator-managed extras) are not drift.
+    """
     mismatches = []
-
-    if cfg.get('esxi', {}).get('default_datastore') != expected.get('esxi', {}).get('default_datastore'):
-        mismatches.append(
-            f"esxi.default_datastore cfg={cfg.get('esxi', {}).get('default_datastore')!r} env={expected.get('esxi', {}).get('default_datastore')!r}"
-        )
-
-    if set(cfg.get('datastores', {}).keys()) != set(expected.get('datastores', {}).keys()):
-        mismatches.append(
-            f"datastores keys cfg={sorted(cfg.get('datastores', {}).keys())} env={sorted(expected.get('datastores', {}).keys())}"
-        )
-
-    cfg_templates = cfg.get('templates', {})
-    exp_templates = expected.get('templates', {})
-    if set(cfg_templates.keys()) != set(exp_templates.keys()):
-        mismatches.append(f"templates keys cfg={sorted(cfg_templates.keys())} env={sorted(exp_templates.keys())}")
-
-    for tname in sorted(set(cfg_templates.keys()) & set(exp_templates.keys())):
-        c = cfg_templates.get(tname, {})
-        e = exp_templates.get(tname, {})
-        for field in ('datastore', 'path', 'vmx', 'disk'):
-            if c.get(field) != e.get(field):
-                mismatches.append(f"template.{tname}.{field} cfg={c.get(field)!r} env={e.get(field)!r}")
-        c_allowed = sorted(c.get('allowed_datastores') or [])
-        e_allowed = sorted(e.get('allowed_datastores') or [])
-        if c_allowed != e_allowed:
-            mismatches.append(f"template.{tname}.allowed_datastores cfg={c_allowed} env={e_allowed}")
-
+    _drift_compare(cfg, expected, '', mismatches, root=True)
     ok = len(mismatches) == 0
     details = 'in sync' if ok else '; '.join(mismatches[:8])
     if len(mismatches) > 8:
@@ -252,11 +416,97 @@ def _helper_error_target(args, *, user, host, port, key) -> str:
     return ' '.join(text.split()) or 'helper'
 
 
+# The helper protocol, and the part of it that is deliberately not uniform.
+#
+# A helper command that decides its own outcome reports it as one
+# `key=value` line on stdout (`probe-vm`) or as one `status=` line
+# (`soft-delete`, `purge`); a failure of such a command is a non-zero exit
+# with an `ERROR: ...` line on stderr and an empty stdout.
+#
+# The convention is narrower than it looks: "success is exit 0 with exactly
+# one line on stdout" holds for `preflight` (the line is `OK`), for
+# `probe-vm` (the line is the `key=value` report) and for `soft-delete` and
+# `purge` (the line is `status=...`), and for every argument-validation
+# failure (the stdout stays empty and the `ERROR: ...` line goes to stderr).
+# It does not hold for three commands:
+#
+#   - `mkdir-vm` prints nothing at all when it succeeds. The client learns
+#     that the directory was created from the exit status of the call, and
+#     the `probe-vm` report is what tells it later whether the directory is
+#     still there.
+#   - `clone-disk` and `expand-disk` print the output of `vmkfstools`,
+#     which is the output of the tool, not a line of the helper.
+#
+# The client therefore never requires the stdout of a helper call to be
+# empty. It requires a `status=` line only from `soft-delete` and `purge`
+# (see `HELPER_COMMAND_STATUSES` below) and exactly `OK` from `preflight`
+# (see `helper_preflight_ok` below); a command outside that set is accepted
+# on its exit status alone.
+#
+# The commands that relay the output of `vim-cmd` - `register`,
+# `unregister`, `power-on`, `power-off`, `power-state` and `getallvms` -
+# do not follow that shape either: their stdout is the tool's own output.
+# That is a decision, not an oversight. The parsing of those outputs depends
+# on the real shape of the `vim-cmd` output, which cannot be verified
+# without a live ESXi host, so rewriting them into a fixed format now
+# would trade a known coupling for an unverified one. The two places
+# where this client parses such an output - the VMID of the `register`
+# command and the power state of the `power-state` command - say so
+# where they parse it.
+
+
+def _helper_status(cp):
+    """The `status=` value the ESXi helper reported on its standard output.
+
+    The helper reports the outcome of a command as one `status=` line. An
+    empty standard output means that the command did not report an outcome.
+    """
+    raw = getattr(cp, 'stdout', None)
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode('utf-8', errors='replace')
+    else:
+        text = str(raw or '')
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith('status='):
+            return line.split('=', 1)[1].strip()
+    return None
+
+
+# The outcome the ESXi helper reports for the commands whose result the
+# client acts on. A helper that exits 0 without one of the statuses of its
+# command has not reported an outcome the client can act on: such a call is
+# an error and not a success.
+#
+# The table belongs to the boundary to the helper, so that no call site can
+# act on an answer that was not understood.
+HELPER_COMMAND_STATUSES = {
+    'soft-delete': ('moved', 'already-moved'),
+    'purge': ('purged', 'already-purged'),
+}
+
+
+def _require_helper_status(cp, command, allowed):
+    """The status a successful helper call has to report.
+
+    The helper reports the outcome of a command as one `status=` line. A
+    helper that exits 0 but prints nothing, or prints a status this client
+    does not know, has not reported an outcome that can be acted on: the
+    call is an error.
+    """
+    status = _helper_status(cp)
+    if status is None:
+        raise RuntimeError(f'ESXi helper {command} reported no status on stdout')
+    if status not in allowed:
+        raise RuntimeError(f'ESXi helper {command} reported an unexpected status: {status!r}')
+    return status
+
+
 def run_esxi_helper(env, args: list[str], stdin: bytes | None = None, check: bool = True) -> CompletedProcess:
     user, host, port, key = _ssh_target(env)
     cmd = ['ssh', '-i', key, '-p', port, f'{user}@{host}', *args]
     try:
-        return subprocess.run(cmd, input=stdin, check=check, capture_output=True)
+        cp = subprocess.run(cmd, input=stdin, check=check, capture_output=True)
     except subprocess.CalledProcessError as e:
         # The helper reports why it failed on stderr; surface that reason
         # instead of only the generic non-zero exit status.
@@ -268,6 +518,15 @@ def run_esxi_helper(env, args: list[str], stdin: bytes | None = None, check: boo
         if e.returncode == 255:
             raise RuntimeError(f'ESXi SSH transport failure while attempting helper {target}: rc={e.returncode}; detail={detail}') from None
         raise RuntimeError(f'ESXi helper {target} failed: rc={e.returncode}; detail={detail}') from None
+    # The answer of the helper is only accepted when the client understands
+    # it: a command that reports an outcome has to report one of the
+    # statuses of that command. A helper that exits 0 without one has not
+    # reported that the move or the removal happened.
+    command = str(args[0]) if args else ''
+    allowed = HELPER_COMMAND_STATUSES.get(command)
+    if allowed is not None:
+        _require_helper_status(cp, command, allowed)
+    return cp
 
 
 
@@ -329,8 +588,28 @@ def run_govc(env, args, check=True):
 
 
 def validate_vm_name(name):
-    if not VM_RE.match(name or ''):
+    """Validate a VM name.
+
+    A VM name becomes a path leaf, so the `..` rule of the path check applies
+    here as well.
+    """
+    n = name or ''
+    if not VM_RE.match(n) or '..' in n:
         raise ValueError('invalid vm name')
+
+
+def validate_deleted_name(name):
+    """Validate a generated tombstone name (`<vm-name>-<YYYYMMDD-HHMMSS>`).
+
+    A tombstone is longer than the VM name it was generated from, so it is
+    validated by its own rule instead of `validate_vm_name()`. The accepted
+    characters and the length limit are the ones the ESXi helper's
+    `safe_deleted_name()` enforces on the far side, and a name containing
+    `..` is rejected like every other path leaf.
+    """
+    n = name or ''
+    if not DELETED_NAME_RE.match(n) or '..' in n:
+        raise ValueError('invalid deleted name')
 
 
 def validate_hostname(hostname):
@@ -338,6 +617,21 @@ def validate_hostname(hostname):
     if not HOST_RE.match(host) or len(host) > HOST_MAX_LEN:
         raise ValueError('invalid hostname: expected a DNS label or dot-separated FQDN '
                          '(lowercase a-z, 0-9, hyphen; label max 63 chars, total max 253 chars)')
+
+
+def default_hostname(vm_name):
+    """Derive the default hostname of a VM from its name.
+
+    Dots are kept when every dot-separated part is a valid hostname label;
+    any other name is substituted as a whole, the way it always was.
+    """
+    name = (vm_name or '').lower()
+    labels = name.split('.')
+    if all(HOST_LABEL_RE.match(label) for label in labels):
+        candidate = '.'.join(labels)
+        if len(candidate) <= HOST_MAX_LEN:
+            return candidate
+    return re.sub(r'[^a-z0-9-]', '-', name)
 
 
 def validate_network(cfg, net):
@@ -353,6 +647,12 @@ def validate_template(cfg, template):
     for k in ('path', 'vmx', 'disk', 'datastore'):
         if not t.get(k):
             raise ValueError(f'template.{k} missing')
+    # The name of the VMX of the template is concatenated into a path of the
+    # datastore, so it has to be a plain file name inside the template
+    # directory - the same rule the disk of the template gets, and the rule
+    # the ESXi helper enforces on the far side.
+    if not is_safe_template_file_name(t.get('vmx')):
+        raise ValueError(f'unsafe template vmx: {t.get("vmx")!r}')
     return t
 
 
@@ -383,12 +683,127 @@ def validate_template_placement(template, target_datastore):
 
 def validate_limits(cfg, cpu, ram_mb, disk_gb):
     lim = cfg.get('limits', {})
+    if cpu < 1:
+        raise ValueError('cpu must be positive')
+    if ram_mb < 1:
+        raise ValueError('ram must be positive')
+    if disk_gb < 1:
+        raise ValueError('disk must be positive')
     if cpu > lim.get('max_cpu', 8):
         raise ValueError('cpu above limit')
     if ram_mb > lim.get('max_ram_mb', 32768):
         raise ValueError('ram above limit')
     if disk_gb > lim.get('max_disk_gb', 300):
         raise ValueError('disk above limit')
+
+
+# --- the defaults of a create -------------------------------------------------
+#
+# The resource and the access parameters of a create do not have to be given
+# on every invocation: the cpu, the ram and the disk size come from the
+# selected template, the guest user and the guest-login key come from the
+# global defaults. An explicit flag always wins over a default.
+#
+# A default that is not configured is reported, never guessed: a create that
+# falls back to a value nobody chose provisions a VM nobody asked for.
+
+
+def _configured_default(value, message):
+    """A configured default, or the error that names the missing one."""
+    if value is None or value == '':
+        raise ValueError(message)
+    return value
+
+
+def _configured_int(value, label, message):
+    """A configured default that has to be a whole number."""
+    value = _configured_default(value, message)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f'{label} must be a whole number: {value!r}') from None
+
+
+def _resource_value(given, name):
+    """The resource a flag carries, or None when the flag was not given."""
+    if given is None:
+        return None
+    try:
+        return int(given)
+    except (TypeError, ValueError):
+        raise ValueError(f'{name} must be a whole number: {given!r}') from None
+
+
+def resolve_create_defaults(cfg, template, template_name, args):
+    """The resources and the access of a create, with the defaults filled in.
+
+    An explicit flag always wins. A value that is not given comes from the
+    default of the selected template - the cpu, the ram and the disk size -
+    or from the global default - the guest user and the guest-login key.
+
+    A default that is not configured is an error that names what is missing.
+    The defaults are resolved before the state of the VM is written and
+    before the datastore is touched, so a create that cannot be satisfied
+    leaves nothing behind.
+    """
+    template_defaults = template.get('defaults') or {}
+    global_defaults = cfg.get('defaults') or {}
+
+    cpu = _resource_value(getattr(args, 'cpu', None), 'cpu')
+    if cpu is None:
+        cpu = _configured_int(
+            template_defaults.get('cpu'),
+            f'templates.{template_name}.defaults.cpu',
+            f'template {template_name} has no default cpu: '
+            f'set templates.{template_name}.defaults.cpu or pass --cpu',
+        )
+
+    ram_mb = _resource_value(getattr(args, 'ram_mb', None), 'ram_mb')
+    if ram_mb is None:
+        ram_mb = _configured_int(
+            template_defaults.get('ram_mb'),
+            f'templates.{template_name}.defaults.ram_mb',
+            f'template {template_name} has no default ram_mb: '
+            f'set templates.{template_name}.defaults.ram_mb or pass --ram-mb',
+        )
+
+    disk_gb = _resource_value(getattr(args, 'disk_gb', None), 'disk_gb')
+    if disk_gb is None:
+        # The size of the disk of the VMs that are created from a template is
+        # the capacity the template declares: it is the smallest size ESXi
+        # can satisfy for that template, so it is a default that works.
+        declared = template_defaults.get('disk_gb')
+        if declared is None:
+            declared = template.get('disk_gb')
+        disk_gb = _configured_int(
+            declared,
+            f'templates.{template_name}.defaults.disk_gb',
+            f'template {template_name} has no default disk size: '
+            f'set templates.{template_name}.defaults.disk_gb or pass --disk-gb',
+        )
+
+    user = getattr(args, 'user', None)
+    if user is None:
+        user = _configured_default(
+            global_defaults.get('user'),
+            'no default guest user is configured: set defaults.user or pass --user',
+        )
+
+    ssh_key_file = getattr(args, 'ssh_key_file', None)
+    if ssh_key_file is None:
+        ssh_key_file = _configured_default(
+            global_defaults.get('ssh_key_file'),
+            'no default guest ssh key is configured: '
+            'set defaults.ssh_key_file or pass --ssh-key-file',
+        )
+
+    return {
+        'cpu': cpu,
+        'ram_mb': ram_mb,
+        'disk_gb': disk_gb,
+        'user': user,
+        'ssh_key_file': ssh_key_file,
+    }
 
 
 def _validate_safe_leaf_name(name, label='name'):
@@ -414,7 +829,16 @@ def validate_safe_vm_path(cfg, datastore, path, vm_name):
 def validate_safe_deleted_path(cfg, datastore, path, deleted_name=None):
     ds = validate_datastore(cfg, datastore)
     deleted_dir = ds.get('deleted_dir', '_deleted')
+    # The name of the tombstone directory is operator-supplied and becomes a
+    # path component, so it has to be a plain directory name: a name that
+    # climbs out of the datastore would make the check below vacuous.
+    _validate_safe_leaf_name(deleted_dir, 'deleted dir')
     root = os.path.normpath(f"{ds['path']}/{deleted_dir}")
+    # A record that was corrupted by hand can carry anything, including no
+    # path at all. It is refused here, with the error style of the module,
+    # instead of raising a `TypeError` out of `os.path.normpath()`.
+    if not isinstance(path, str) or not path:
+        raise ValueError('unsafe deleted path')
     p = os.path.normpath(path)
     if p == root:
         raise ValueError('unsafe deleted path')
@@ -476,10 +900,18 @@ def render_metadata(instance_id, hostname):
 
 
 def render_userdata(username, ssh_key):
+    """Render the cloud-init user-data for a guest.
+
+    The ssh key is validated here as well: this is the boundary that writes
+    into cloud-init (and from there into GuestInfo), so private key material
+    can never reach the guest.
+    """
+    key_type, blob, comment = _parse_public_key_line(ssh_key, source='ssh key')
+    pubkey = _format_public_key_line(key_type, blob, comment)
     ud = {
         'users': [{
             'name': username, 'groups': 'wheel', 'shell': '/bin/bash',
-            'sudo': ['ALL=(ALL) NOPASSWD:ALL'], 'ssh_authorized_keys': [ssh_key]
+            'sudo': ['ALL=(ALL) NOPASSWD:ALL'], 'ssh_authorized_keys': [pubkey]
         }],
         'ssh_pwauth': False,
         'disable_root': True,
@@ -594,12 +1026,365 @@ def _state_path(zone, vm_name):
     return STATE / zone / f'{vm_name}.json'
 
 
-def _find_vm_state(vm_name):
-    for zone in ('active', 'pending', 'deleted', 'failed'):
-        p = _state_path(zone, vm_name)
-        if p.exists():
-            return zone, p
-    return None, None
+# --- the canonical state model ------------------------------------------------
+#
+# The state of a VM lives in one record, and the record carries the phase of
+# the VM in its `phase` field. The zone a record is stored in is a derived
+# index, not the source of truth, so a legacy record without a `phase` field
+# is still read correctly: its phase is derived from its zone and its status.
+#
+# A VM entity is identified by its `state_uuid`, not by its name: a deleted VM
+# and a later VM created with the same name are two different entities.
+#
+# phase rank: creating(10) < failed(20) < active(30) < deleting(40)
+#             < deleted(50) < purging(55) < purged(60)
+#
+# The rank resolves the record sets that a state transition can leave behind:
+# a failed create (`failed`) outranks the in-flight create (`creating`) it
+# replaced, a recovered VM (`active`) outranks the failed record it replaced,
+# a tombstone (`deleted`) outranks the `deleting` record it replaced, a purge
+# in flight (`purging`) outranks the tombstone it is purging, and a purge
+# receipt (`purged`) outranks the tombstone it replaced.
+
+STATE_ZONES = ('active', 'pending', 'deleted', 'failed')
+
+PHASE_RANK = {
+    'creating': 10,
+    'failed': 20,
+    'active': 30,
+    'deleting': 40,
+    'deleted': 50,
+    'purging': 55,
+    'purged': 60,
+}
+
+# The zone a phase is indexed in. The zone is derived from the phase, so a
+# record and its zone never disagree about the phase of the VM.
+PHASE_ZONE = {
+    'creating': 'pending',
+    'failed': 'failed',
+    'active': 'active',
+    'deleting': 'active',
+    'deleted': 'deleted',
+    'purging': 'deleted',
+    'purged': 'failed',
+}
+
+# The phase a record of a zone falls back to when it carries no explicit
+# `phase` field (a record written before the phase existed).
+ZONE_PHASE = {
+    'pending': 'creating',
+    'active': 'active',
+    'deleted': 'deleted',
+    'failed': 'failed',
+}
+
+# The phases that hold a VM name: the VM is being created, is running, is
+# being deleted, or failed. A name held by one of them cannot be reused.
+CURRENT_PHASES = ('creating', 'active', 'deleting', 'failed')
+
+# The phases that are history: the VM was deleted, is being purged, or was
+# purged. They do not hold the name, and they never outrank a current
+# incarnation of it.
+HISTORICAL_PHASES = ('deleted', 'purging', 'purged')
+
+# The phases that hold a slot against `limits.max_vms_total`.
+QUOTA_PHASES = ('creating', 'active', 'deleting')
+
+
+def _is_purge_receipt(path, status, record=None):
+    """Whether a record is a purge receipt.
+
+    A purge receipt is written as `failed/<tombstone>.purged.json` and holds
+    the tombstone it replaced; the tombstone itself lives in `deleted/`.
+
+    The name of the file alone does not decide: the record of a failed
+    create of a VM that is named `*.purged` is stored under the very same
+    name, and it must not be read as a receipt - a failed create is a
+    current phase that holds the name of the VM, a receipt is history.
+
+    The record itself decides. It either says that it is a receipt, or it
+    names the VM it belongs to: the stem of the record of a failed create
+    is the name of the VM, the stem of a receipt is the name of the
+    tombstone it replaced.
+    """
+    if status == 'purged':
+        return True
+    if path is None:
+        return False
+    stem = pathlib.Path(path).stem
+    if not stem.endswith('.purged'):
+        return False
+    base = stem[:-len('.purged')]
+    record = record if isinstance(record, dict) else {}
+    vm_name = record.get('vm_name')
+    if isinstance(vm_name, str) and vm_name.strip():
+        return stem != vm_name.strip()
+    deleted_name = record.get('deleted_name')
+    if isinstance(deleted_name, str) and deleted_name.strip():
+        # The record holds the tombstone it replaced, and the file is named
+        # after that tombstone.
+        return base == deleted_name.strip()
+    # A record that names neither the VM nor the tombstone cannot be told
+    # apart from its file name: it is not read as a receipt.
+    return False
+
+
+def _record_phase(zone, st, path=None):
+    """The phase of a state record.
+
+    An explicit `phase` field is authoritative. A legacy record without one
+    is read through its zone and its status:
+
+    | zone    | condition                        | phase    |
+    |---------|----------------------------------|----------|
+    | pending | always                           | creating |
+    | active  | the status names a phase         | that one |
+    | active  | otherwise                        | active   |
+    | deleted | always                           | deleted  |
+    | failed  | a purge receipt                  | purged   |
+    | failed  | otherwise                        | failed   |
+
+    A purge receipt is a failed-zone record that holds the tombstone it
+    replaced: the file is named `<tombstone>.purged.json` and the record
+    says so.
+    """
+    if not isinstance(st, dict):
+        st = {}
+    phase = st.get('phase')
+    if isinstance(phase, str) and phase in PHASE_RANK:
+        return phase
+    status = st.get('status')
+    if zone == 'pending':
+        # The pending zone only holds an in-flight create.
+        return 'creating'
+    if zone == 'failed' and _is_purge_receipt(path, status, st):
+        return 'purged'
+    if zone == 'active' and isinstance(status, str) and status in PHASE_RANK and status != 'active':
+        return status
+    default = ZONE_PHASE.get(zone)
+    if default is not None:
+        return default
+    return 'failed'
+
+
+def _entity_key(st, zone, path):
+    """The entity key of a state record: its `state_uuid`.
+
+    A record without a usable `state_uuid` cannot be identified, so it keeps
+    a key of its own file. It is never merged with another record.
+    """
+    if isinstance(st, dict):
+        uuid_ = st.get('state_uuid')
+        if isinstance(uuid_, str) and uuid_.strip():
+            return 'uuid:' + uuid_.strip()
+        if isinstance(uuid_, (int, float)) and not isinstance(uuid_, bool):
+            return 'uuid:' + str(uuid_)
+    return 'file:' + f'{zone}/{pathlib.Path(path).name}'
+
+
+def _updated_at_key(st):
+    """A sortable key for the `updated_at` of a record (newest last)."""
+    raw = st.get('updated_at') if isinstance(st, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return (0, 0.0, '')
+    try:
+        ts = dt.datetime.fromisoformat(raw.strip().replace('Z', '+00:00'))
+    except ValueError:
+        return (0, 0.0, raw)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    return (1, ts.timestamp(), raw)
+
+
+def _read_state_record(path):
+    """Read a state record.
+
+    A record that cannot be parsed does not stop the readers - one corrupt
+    file must not hide every other VM - but it stays visible: the error is
+    returned next to the empty record, and the commands report it.
+    """
+    try:
+        st = json_read(path, default={})
+    except json.JSONDecodeError as exc:
+        return {}, f'{path.name}: invalid json: {exc}'
+    except UnicodeDecodeError:
+        return {}, f'{path.name}: not valid utf-8'
+    except OSError as exc:
+        return {}, f'{path.name}: unreadable: {exc}'
+    if not isinstance(st, dict):
+        return {}, f'{path.name}: not a json object'
+    return st, None
+
+
+def _state_records():
+    """Every state record of the four zones.
+
+    Yields (zone, path, record, error) tuples; `error` is None for a record
+    that was read, and describes the problem for a record that was not.
+    """
+    for zone in STATE_ZONES:
+        d = STATE / zone
+        if not d.exists():
+            continue
+        for p in sorted(d.glob('*.json')):
+            st, error = _read_state_record(p)
+            yield zone, p, st, error
+
+
+def _canonical_record(candidates):
+    """The canonical record of one entity.
+
+    The record with the highest phase rank wins; a tie is broken by the newer
+    `updated_at` and then by the path, so the result never depends on the
+    order the files are read in.
+    """
+    def rank(item):
+        zone, path, st, _error = item
+        return (PHASE_RANK[_record_phase(zone, st, path)], _updated_at_key(st), str(path))
+
+    return max(candidates, key=rank)
+
+
+def _canonical_entities():
+    """The canonical record of every VM entity in the state store.
+
+    The records are grouped by their entity key (the `state_uuid`), and the
+    canonical record of a group is the one with the highest phase rank.
+    """
+    grouped = {}
+    for zone, path, st, error in _state_records():
+        grouped.setdefault(_entity_key(st, zone, path), []).append((zone, path, st, error))
+    entities = []
+    for key in sorted(grouped):
+        zone, path, st, error = _canonical_record(grouped[key])
+        phase = _record_phase(zone, st, path)
+        entities.append({
+            'key': key,
+            'phase': phase,
+            'zone': PHASE_ZONE[phase],
+            'path': path,
+            'record': st,
+            'error': error,
+        })
+    return entities
+
+
+def _entity_matches_name(entity, vm_name):
+    """Whether an entity carries the given VM name.
+
+    The record's `vm_name` field is the name of the VM, and it is what the
+    answer is matched on: a record that names a different VM is never the
+    answer for a name, whatever its file is called.
+
+    A record of an earlier release carries no `vm_name` at all. The name of
+    the file it is stored in is then the only name it has - but only where
+    the file is named after the VM. The deleted zone and the purge receipts
+    are named after the tombstone, not after the VM, so a record there is
+    never matched by the name of its file: the tombstone of `foo`, stored at
+    `deleted/foo-20260101-000000.json`, must not answer for the name
+    `foo-20260101-000000`.
+    """
+    st = entity['record']
+    name = st.get('vm_name')
+    if isinstance(name, str) and name.strip():
+        return name.strip() == vm_name
+    if entity['phase'] in HISTORICAL_PHASES:
+        return False
+    return entity['path'].stem == vm_name
+
+
+def _canonical_by_name(entities, vm_name):
+    """The canonical record of the VM with the given name.
+
+    The entities that carry a name are split into the current ones - a VM
+    that is being created, that is running, that is being deleted, or that
+    failed - and the historical ones - a VM that was deleted or purged. A
+    current incarnation always wins: the tombstone of an older VM of the same
+    name must never outrank a live VM of that name.
+
+    Within the winning group the newer canonical record wins, then the higher
+    phase rank, then the path.
+    """
+    matches = _entities_by_name(entities, vm_name)
+    if not matches:
+        return None
+    current = [e for e in matches if e['phase'] in CURRENT_PHASES]
+    group = current if current else matches
+    return max(
+        group,
+        key=lambda e: (_updated_at_key(e['record']), PHASE_RANK[e['phase']], str(e['path'])),
+    )
+
+
+def _entities_by_name(entities, vm_name):
+    """Every entity that carries the given VM name."""
+    return [e for e in entities if _entity_matches_name(e, vm_name)]
+
+
+def _entity_by_key(key):
+    """The canonical record of the entity with the given key, read again.
+
+    The reconciliation reads the state again under the per-VM lock, so that
+    it acts on the record that is there while the VM is held and not on the
+    one it saw before it waited for the lock. None is returned when the
+    entity has no record any more.
+    """
+    for entity in _canonical_entities():
+        if entity['key'] == key:
+            return entity
+    return None
+
+
+def _canonical_by_uuid(entities, state_uuid):
+    """The canonical record of the entity with the given `state_uuid`."""
+    if not isinstance(state_uuid, str) or not state_uuid.strip():
+        return None
+    key = 'uuid:' + state_uuid.strip()
+    for entity in entities:
+        if entity['key'] == key:
+            return entity
+    return None
+
+
+def _canonical_tombstone(entities, deleted_name):
+    """The canonical record of the tombstone with the given name.
+
+    A tombstone is the record of a deleted VM. It is stored in the deleted
+    zone under the tombstone name, and the purge receipt that replaced it is
+    stored in the failed zone under the same name with the `.purged` suffix.
+    Both are the same entity, so the canonical record is the receipt once it
+    was written.
+    """
+    for entity in entities:
+        if entity['phase'] not in ('deleted', 'purging', 'purged'):
+            continue
+        record = entity['record']
+        if record.get('deleted_name') == deleted_name:
+            return entity
+        if entity['path'].name in (f'{deleted_name}.json', f'{deleted_name}.purged.json'):
+            return entity
+    return None
+
+
+def _active_entity_by_name(entities, vm_name):
+    """The entity of the given name that is in the `active` phase.
+
+    Unlike `_canonical_by_name()` this does not stop at the entity with the
+    newest record: an active VM of the same name must be found even when a
+    tombstone of an older VM of that name exists, or when a failed record of
+    the same name is newer.
+    """
+    active = [
+        e for e in entities
+        if e['phase'] == 'active' and _entity_matches_name(e, vm_name)
+    ]
+    if not active:
+        return None
+    return max(
+        active,
+        key=lambda e: (_updated_at_key(e['record']), PHASE_RANK[e['phase']], str(e['path'])),
+    )
 
 
 def _read_vm_info_blob(env, vm_name):
@@ -644,6 +1429,240 @@ def _validate_private_key_permissions(key_path):
             f'insecure private key permissions for {key_path}: {oct(st_mode)}; '
             f'require 0o600 (run: chmod 600 {shlex.quote(str(p))})'
         )
+
+
+# --- guest-login ssh keypair -------------------------------------------------
+# The guest-login keypair is the operator's own keypair for the new VM: the
+# PUBLIC half is installed in the guest user's authorized_keys, the PRIVATE
+# half is used for the local ssh readiness check. It is unrelated to the
+# vmctl -> ESXi helper keypair (the runtime environment: ESXI_SSH_KEY).
+
+SSH_PUBLIC_KEY_TYPES = (
+    'ssh-ed25519',
+    'ssh-rsa',
+    'ecdsa-sha2-nistp256',
+    'ecdsa-sha2-nistp384',
+    'ecdsa-sha2-nistp521',
+    'sk-ssh-ed25519@openssh.com',
+    'sk-ecdsa-sha2-nistp256@openssh.com',
+)
+
+# Private key formats are rejected explicitly: private key material must never
+# reach cloud-init / GuestInfo.
+PRIVATE_KEY_MARKERS = (
+    '-----BEGIN OPENSSH PRIVATE KEY-----',
+    '-----BEGIN RSA PRIVATE KEY-----',
+    '-----BEGIN EC PRIVATE KEY-----',
+    '-----BEGIN DSA PRIVATE KEY-----',
+    '-----BEGIN PRIVATE KEY-----',
+    'PuTTY-User-Key-File-',
+)
+
+# Number of length-prefixed fields an OpenSSH public key blob carries, per type
+# (the leading field is the key type itself).
+SSH_PUBLIC_KEY_FIELDS = {
+    'ssh-ed25519': 1,
+    'ssh-rsa': 2,
+    'ecdsa-sha2-nistp256': 2,
+    'ecdsa-sha2-nistp384': 2,
+    'ecdsa-sha2-nistp521': 2,
+    'sk-ssh-ed25519@openssh.com': 2,
+    'sk-ecdsa-sha2-nistp256@openssh.com': 3,
+}
+
+_BASE64_CHARS = frozenset(
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
+)
+
+# ssh-keygen must never block the CLI on a passphrase prompt.
+SSH_KEYGEN_TIMEOUT_SEC = 15
+
+
+class SshKeyError(ValueError, RuntimeError):
+    """The guest-login ssh keypair is missing, invalid or unusable.
+
+    Derives from both ValueError (the supplied input is invalid) and
+    RuntimeError (the keypair cannot be used in this environment), so either
+    exception style catches it.
+    """
+
+
+def _public_key_fields(data):
+    """Split an OpenSSH wire-format blob into its length-prefixed fields."""
+    fields = []
+    off = 0
+    while off < len(data):
+        if off + 4 > len(data):
+            raise ValueError('truncated length prefix')
+        size = int.from_bytes(data[off:off + 4], 'big')
+        off += 4
+        if size > len(data) - off:
+            raise ValueError('truncated field')
+        fields.append(data[off:off + size])
+        off += size
+    return fields
+
+
+def _parse_public_key_line(text, *, source='ssh key'):
+    """Parse an OpenSSH public key into (key_type, blob, comment).
+
+    Single source of truth for public key parsing: it rejects private key
+    material, empty input, more than one key entry, malformed lines and
+    unsupported key types. The trailing comment is informational only.
+    """
+    if text is None:
+        raise SshKeyError(f'{source}: no key data')
+    raw = str(text)
+    for marker in PRIVATE_KEY_MARKERS:
+        if marker in raw:
+            raise SshKeyError(
+                f'{source}: contains {marker}; expected an OpenSSH public key file, '
+                'not a private key'
+            )
+    entries = [
+        line.strip()
+        for line in raw.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    ]
+    entries = [line for line in entries if line]
+    if not entries:
+        raise SshKeyError(f'{source}: file is empty; expected an OpenSSH public key')
+    if len(entries) > 1:
+        raise SshKeyError(
+            f'{source}: expected exactly one OpenSSH public key, found {len(entries)} entries'
+        )
+    line = entries[0]
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in line):
+        raise SshKeyError(f'{source}: control characters are not allowed in a public key')
+    fields = line.split()
+    if len(fields) < 2:
+        raise SshKeyError(f'{source}: malformed public key line: {line!r}')
+    key_type, blob = fields[0], fields[1]
+    if key_type not in SSH_PUBLIC_KEY_TYPES:
+        raise SshKeyError(
+            f'{source}: unsupported key type {key_type!r}; expected one of: '
+            + ', '.join(SSH_PUBLIC_KEY_TYPES)
+        )
+    if not blob or any(ch not in _BASE64_CHARS for ch in blob):
+        raise SshKeyError(f'{source}: malformed public key blob')
+    return key_type, blob, ' '.join(fields[2:])
+
+
+def _format_public_key_line(key_type, blob, comment=''):
+    """Render a parsed public key back into its canonical single-line form."""
+    line = f'{key_type} {blob}'
+    if comment:
+        line += f' {comment}'
+    return line
+
+
+def _validate_public_key_blob(key_type, blob, *, source='ssh key'):
+    """Check that the base64 blob is a well-formed OpenSSH public key."""
+    padded = blob + '=' * (-len(blob) % 4)
+    try:
+        data = base64.b64decode(padded, validate=True)
+    except ValueError as exc:
+        raise SshKeyError(f'{source}: public key blob is not valid base64') from exc
+    try:
+        fields = _public_key_fields(data)
+    except ValueError as exc:
+        raise SshKeyError(
+            f'{source}: public key blob is not a valid OpenSSH public key: {exc}'
+        ) from exc
+    if not fields:
+        raise SshKeyError(f'{source}: public key blob is empty')
+    embedded = fields[0].decode('utf-8', errors='replace')
+    if embedded != key_type:
+        raise SshKeyError(
+            f'{source}: public key blob declares type {embedded!r}, expected {key_type!r}'
+        )
+    expected = SSH_PUBLIC_KEY_FIELDS[key_type]
+    if len(fields) - 1 != expected:
+        raise SshKeyError(
+            f'{source}: public key blob for {key_type!r} carries {len(fields) - 1} field(s), '
+            f'expected {expected}'
+        )
+    body = fields[1:]
+    if key_type in ('ssh-ed25519', 'sk-ssh-ed25519@openssh.com'):
+        if len(body[0]) != 32:
+            raise SshKeyError(f'{source}: malformed {key_type} key: bad key length')
+    elif 'ecdsa-sha2-' in key_type:
+        curve = body[0].decode('utf-8', errors='replace')
+        expected_curve = key_type.split('ecdsa-sha2-', 1)[1].split('@', 1)[0]
+        if curve != expected_curve:
+            raise SshKeyError(
+                f'{source}: EC key curve {curve!r} does not match key type {key_type!r}'
+            )
+    elif key_type == 'ssh-rsa':
+        if not body[0] or not body[1]:
+            raise SshKeyError(f'{source}: malformed RSA key: missing modulus or exponent')
+
+
+def _public_key_from_private_key(private_path):
+    """Derive the OpenSSH public key of a private key with `ssh-keygen -y`.
+
+    stdin is closed and the call is bounded by a timeout, so a passphrase
+    protected private key fails fast instead of blocking the CLI.
+    """
+    cmd = ['ssh-keygen', '-y', '-P', '', '-f', str(private_path)]
+    try:
+        cp = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=SSH_KEYGEN_TIMEOUT_SEC,
+        )
+    except FileNotFoundError as exc:
+        raise SshKeyError(
+            'ssh-keygen not found: cannot verify that the ssh public key matches '
+            'its private key'
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SshKeyError(
+            f'ssh-keygen timed out after {SSH_KEYGEN_TIMEOUT_SEC}s while reading '
+            f'{private_path}: the private key is probably passphrase protected'
+        ) from exc
+    if cp.returncode != 0:
+        detail = (cp.stderr or cp.stdout or '').strip().splitlines()
+        raise SshKeyError(
+            f'cannot derive the public key from {private_path}: '
+            f'{detail[-1] if detail else "ssh-keygen failed"}; the private key must be '
+            'readable and must not be passphrase protected'
+        )
+    key_type, blob, _comment = _parse_public_key_line(
+        cp.stdout, source=f'public key derived from {private_path}'
+    )
+    return key_type, blob
+
+
+def _validate_guest_ssh_keypair(pub_path):
+    """Validate the guest-login ssh keypair and return the public key line.
+
+    The public key file must hold exactly one OpenSSH public key. The matching
+    private key is the same path without a trailing ".pub"; it must exist, have
+    safe permissions and derive the same public key.
+    """
+    path = pathlib.Path(os.path.expanduser(str(pub_path)))
+    if not path.exists():
+        raise SshKeyError(f'ssh public key not found: {path}')
+    if not path.is_file():
+        raise SshKeyError(f'ssh public key is not a regular file: {path}')
+    try:
+        raw = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SshKeyError(f'cannot read ssh public key {path}: {exc}') from exc
+    source = f'ssh public key {path}'
+    key_type, blob, comment = _parse_public_key_line(raw, source=source)
+    _validate_public_key_blob(key_type, blob, source=source)
+    private_path = _private_key_from_pub_path(str(path))
+    _validate_private_key_permissions(private_path)
+    derived_type, derived_blob = _public_key_from_private_key(private_path)
+    if (derived_type, derived_blob) != (key_type, blob):
+        raise SshKeyError(
+            f'ssh key pair mismatch: {path} does not match its private key '
+            f'{private_path}; the private key must derive the same public key'
+        )
+    return _format_public_key_line(key_type, blob, comment)
 
 
 def _ssh_ready(ip, username, key_path, timeout_sec=300, interval_sec=5):
@@ -692,9 +1711,14 @@ def _parse_managed_markers(env, vm_name):
 
 
 
-def _count_state(zone):
-    d=STATE/zone
-    return sum(1 for _ in d.glob('*.json')) if d.exists() else 0
+def _count_quota_entities():
+    """The number of VM entities that hold a slot against `max_vms_total`.
+
+    Entities are counted, not files: the pending record a failed create left
+    behind belongs to the same entity as the failed record and must not
+    consume a slot of its own.
+    """
+    return sum(1 for e in _canonical_entities() if e['phase'] in QUOTA_PHASES)
 
 
 def _ensure_quota(cfg):
@@ -703,7 +1727,7 @@ def _ensure_quota(cfg):
     max_per_req = int(lim.get('max_vms_per_request', 1))
     if max_per_req < 1:
         raise RuntimeError('invalid limits.max_vms_per_request: must be >= 1')
-    cur = _count_state('active') + _count_state('pending')
+    cur = _count_quota_entities()
     if cur >= max_total:
         raise RuntimeError(f'max_vms_total reached: {cur}/{max_total}')
 
@@ -784,26 +1808,323 @@ def _inventory_from_getallvms(cfg, env, warnings=None):
     return inv
 
 
+# --- the disk capacity of a template -----------------------------------------
+#
+# The disk of a template decides the smallest disk a VM created from it can
+# have: ESXi grows a disk, but it never shrinks one. The capacity of the
+# template disk is declared in its VMDK descriptor, and it is the *virtual*
+# size of the disk - not the space the disk occupies on the datastore, which
+# a thin or sparse disk is smaller than. A request is compared with the
+# virtual size, because that is the size ESXi compares the request with.
+
+# A VMDK descriptor declares the size of the disk in 512-byte sectors.
+VMDK_SECTOR_BYTES = 512
+
+# The unit of `--disk-gb` and of the `-X` option of `vmkfstools`, which grows
+# a disk: the gibibyte (1024^3), not the decimal gigabyte.
+GIB = 1024 ** 3
+
+# The extent types a VMDK descriptor can declare. The type does not change
+# the capacity of the disk, but an extent of a type this client does not know
+# is reported instead of being guessed.
+VMDK_EXTENT_TYPES = frozenset({
+    'SPARSE', 'FLAT', 'ZEROED', 'VMFSRAW', 'VMFSSPARSE', 'SESPARSE',
+    'SE sparse', 'NOACCESS',
+})
+
+# An extent line of a descriptor: `RW <sectors> <type>`, optionally followed
+# by the name of the file of a flat extent.
+VMDK_EXTENT_CANDIDATE_RE = re.compile(r'\ARW\s')
+
+# The name of a file of a template - its disk, its VMX: a plain file name
+# inside the template directory. It is the rule the ESXi helper's
+# `safe_file()` enforces, and every operator-supplied name that becomes a
+# path component of the datastore has to satisfy it.
+TEMPLATE_FILE_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9._-]{0,120}\Z')
+
+# The descriptor of a VMDK is a small text file at the head of the disk file.
+# Only the head of the file is read: the binary extent data of a monolithic
+# disk follows the descriptor and says nothing about the capacity.
+VMDK_DESCRIPTOR_HEAD_BYTES = 65536
+
+
+def is_safe_template_file_name(value):
+    """Whether a name of a file of a template is a single safe path component.
+
+    The rule is the one the ESXi helper's `safe_file()` enforces: a plain
+    file name inside the template directory and nothing else. Every
+    operator-supplied name that is concatenated into a path of the datastore
+    is checked against it, so that no name of the configuration can point
+    the client at a file outside the template root.
+    """
+    if not isinstance(value, str):
+        return False
+    if not TEMPLATE_FILE_RE.match(value):
+        return False
+    return '..' not in value
+
+
+def parse_vmdk_capacity_bytes(text):
+    """The virtual capacity of a VMDK descriptor, in bytes.
+
+    The descriptor declares the virtual size of the disk in 512-byte sectors:
+    every extent of the disk has an `RW <sectors> <type>` line, and the sum of
+    the sectors of the extents is the capacity of the disk. The space the
+    disk occupies on the datastore is a different number for a thin or sparse
+    disk, and it is not what a disk request is compared with.
+    """
+    sectors = 0
+    extents = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not VMDK_EXTENT_CANDIDATE_RE.match(line):
+            continue
+        fields = line.split()
+        if len(fields) < 3 or not fields[1].isdigit():
+            raise ValueError(f'unsupported VMDK extent line: {line!r}')
+        extent_type = fields[2]
+        # The extent type of a "SE sparse" disk is spelled with two words.
+        if extent_type == 'SE' and len(fields) > 3 and fields[3].lower() == 'sparse':
+            extent_type = 'SE sparse'
+        if extent_type not in VMDK_EXTENT_TYPES:
+            raise ValueError(f'unsupported VMDK extent type: {extent_type!r}')
+        sectors += int(fields[1])
+        extents += 1
+    if not extents:
+        raise ValueError('no RW extent in the VMDK descriptor')
+    return sectors * VMDK_SECTOR_BYTES
+
+
+def vmdk_capacity_to_gib(capacity_bytes):
+    """The smallest whole GiB that covers a capacity in bytes.
+
+    A disk request is counted in GiB, so a capacity that is not a whole
+    number of GiB is rounded up: a request that is smaller than the capacity
+    of the disk cannot be satisfied by ESXi.
+    """
+    return -(-int(capacity_bytes) // GIB)
+
+
+def read_datastore_text(env, datastore, rel_path, suffix='', limit=None):
+    """The content of a file of the datastore, as text.
+
+    The file is read through `govc datastore.download`, the channel the
+    client already reads the template VMX through. `limit` bounds the number
+    of bytes that are read from the head of the file.
+    """
+    local = None
+    try:
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix=suffix, delete=False) as tf:
+            local = tf.name
+        _govc_checked(env, 'datastore.download', [
+            'datastore.download',
+            '-ds', datastore,
+            rel_path,
+            local,
+        ])
+        with open(local, 'rb') as fh:
+            data = fh.read() if limit is None else fh.read(limit)
+        return data.decode('utf-8', errors='replace')
+    finally:
+        if local:
+            try:
+                os.unlink(local)
+            except OSError:
+                pass
+
+
+def _govc_datastore_download(env, datastore, rel_path, limit=None):
+    """The bytes of a file of the datastore.
+
+    The file is read through `govc datastore.download`, the channel the
+    client already reads the template VMX through. `limit` bounds the
+    TRANSFER: the download is streamed and stopped after `limit` bytes, so
+    a file that is larger than the limit is never transferred in full. A
+    download without a limit is not bounded.
+
+    The download writes the file to the standard output of govc, so the
+    transfer can be stopped while it runs. The standard error of govc is
+    collected in a file instead of a pipe: a pipe that nobody reads would
+    block govc while it writes to it.
+    """
+    e = os.environ.copy()
+    e.update(env)
+    e = _normalize_govc_auth(e)
+    govc_bin = e.get('GOVC_BIN') or shutil.which('govc') or '/usr/local/bin/govc'
+    argv = [govc_bin, 'datastore.download', '-ds', datastore, rel_path, '-']
+    with tempfile.TemporaryFile() as errfile:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=errfile, env=e)
+        try:
+            data = proc.stdout.read() if limit is None else proc.stdout.read(limit + 1)
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                # The transfer was stopped at the limit: govc is still
+                # writing the rest of the file.
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        errfile.seek(0)
+        stderr = errfile.read().decode('utf-8', errors='replace').strip()
+    # A download that produced more than the limit was stopped by the
+    # client, not by govc: that is not a failure.
+    stopped = limit is not None and len(data) > limit
+    if limit is not None:
+        data = data[:limit]
+    if proc.returncode != 0 and not stopped:
+        raise RuntimeError(
+            f'govc datastore.download failed: rc={proc.returncode}; stderr={stderr!r}'
+        )
+    return data
+
+
+def read_datastore_text_bounded(env, datastore, rel_path, limit):
+    """The first `limit` bytes of a file of the datastore, as text.
+
+    The transfer is bounded by `limit`: the download is streamed and stopped
+    at the limit, so a file that is larger than the limit is not transferred
+    in full.
+
+    This is how a template descriptor is read. The descriptor is a small
+    text file at the head of the disk file, but the disk file of a
+    monolithic template holds the whole disk: reading it through an
+    unbounded download would transfer the entire virtual size of the
+    template disk on every create.
+    """
+    data = _govc_datastore_download(env, datastore, rel_path, limit=limit)
+    return data.decode('utf-8', errors='replace')
+
+
+def template_datastore_rel_dir(template, src_ds):
+    """The datastore-relative directory of a template."""
+    return os.path.relpath(template['path'], f"/vmfs/volumes/{src_ds}").replace('\\', '/')
+
+
+def template_disk_descriptor_rel_path(template, src_ds):
+    """The datastore-relative path of the VMDK descriptor of a template disk.
+
+    The descriptor is the file the template names as its disk. The template
+    has to live under the template root of the datastore, and the disk has to
+    be a plain file name inside it - the same rules the ESXi helper enforces
+    when it clones the disk, so that the descriptor is never read from
+    outside the template root.
+    """
+    rel_dir = template_datastore_rel_dir(template, src_ds)
+    if not rel_dir.startswith('_templates/'):
+        raise RuntimeError('template_rel_dir must start with _templates/')
+    disk = template['disk']
+    if not is_safe_template_file_name(disk):
+        raise RuntimeError(f'unsafe template disk: {disk!r}')
+    return f"{rel_dir}/{disk}"
+
+
+def template_min_disk_gb(env, template, template_name, src_ds):
+    """The smallest disk size, in GiB, a VM created from a template can have.
+
+    The capacity of the template disk is read from its VMDK descriptor, and
+    it is the virtual capacity of the disk - the size ESXi compares the
+    request with. A template may declare the capacity in its configuration
+    (`disk_gb`); the declared capacity is used when the descriptor cannot be
+    read, and it is the only capacity that is left then.
+
+    The precedence is the measured capacity over the declared one. A
+    measured capacity is the capacity of the disk itself: it cannot be
+    stale, so it never refuses a request the host could satisfy and never
+    allows a request the host cannot satisfy. A declared capacity is a
+    statement in the configuration and can only be stale, so it is never
+    preferred over a measurement. It is used only where no measurement is
+    available, and it is used as a FLOOR: ESXi grows a disk and never
+    shrinks one, so the capacity of a template disk does not decrease, and a
+    capacity that was declared for it is therefore not larger than the
+    capacity it has later. A floor can only refuse a request the host
+    cannot satisfy. A request between the floor and the real capacity is
+    allowed here and refused by the host, which knows the real capacity and
+    reports the refusal by name.
+
+    The descriptor is read through a bounded transfer: only the head of the
+    disk file is transferred, so a template disk that holds its descriptor
+    in the data file is not transferred in full.
+
+    The result is the minimum in GiB, the capacity in bytes and where the
+    capacity came from.
+    """
+    declared = template.get('disk_gb')
+    rel_path = template_disk_descriptor_rel_path(template, src_ds)
+    text = None
+    reason = None
+    try:
+        text = read_datastore_text_bounded(
+            env, src_ds, rel_path, limit=VMDK_DESCRIPTOR_HEAD_BYTES,
+        )
+    except Exception as e:
+        reason = str(e)
+    if text is not None and text.strip():
+        # A descriptor this client does not understand is reported, not
+        # guessed: the capacity of the disk decides whether a request is
+        # refused.
+        try:
+            capacity_bytes = parse_vmdk_capacity_bytes(text)
+        except ValueError as e:
+            raise ValueError(
+                f'the disk descriptor of template {template_name} cannot be read: {e}'
+            ) from None
+        if capacity_bytes <= 0:
+            raise RuntimeError(
+                f'the disk descriptor of template {template_name} declares no capacity'
+            )
+        return vmdk_capacity_to_gib(capacity_bytes), capacity_bytes, 'virtual capacity'
+    if declared is None:
+        detail = reason if reason else 'the disk descriptor is empty'
+        raise RuntimeError(
+            f'cannot determine the disk capacity of template {template_name}: {detail}'
+        )
+    try:
+        declared_gb = int(declared)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f'template.disk_gb must be a whole number of GiB: {declared!r}'
+        ) from None
+    if declared_gb < 1:
+        raise ValueError(f'template.disk_gb must be positive: {declared!r}')
+    return declared_gb, declared_gb * GIB, 'declared capacity'
+
+
 def create_vm(args):
+    validate_vm_name(args.name)
     cfg = load_config(); env = load_env()
     assert_no_install_env_drift(cfg)
     helper_preflight_ok(env)
-    validate_vm_name(args.name)
-    hostname = args.hostname or re.sub(r'[^a-z0-9-]', '-', args.name.lower())
+    hostname = args.hostname or default_hostname(args.name)
     validate_hostname(hostname)
     if not args.network:
         args.network = cfg.get('esxi', {}).get('default_network')
     validate_network(cfg, args.network)
     t = validate_template(cfg, args.template)
-    validate_limits(cfg, args.cpu, args.ram_mb, args.disk_gb)
+    # The resources and the access of the VM are resolved before anything is
+    # created: a default that is not configured is reported before the state
+    # of the VM is written and before the datastore is touched.
+    resolved = resolve_create_defaults(cfg, t, args.template, args)
+    cpu = resolved['cpu']
+    ram_mb = resolved['ram_mb']
+    disk_gb = resolved['disk_gb']
+    user = resolved['user']
+    ssh_key_file = resolved['ssh_key_file']
+    validate_limits(cfg, cpu, ram_mb, disk_gb)
 
     if args.ip != 'dhcp' or args.gateway or args.dns:
         raise RuntimeError('static IP is not supported in v1. Use --ip dhcp and omit --gateway/--dns')
     dns = None
 
-    ssh_key_path = pathlib.Path(os.path.expanduser(args.ssh_key_file))
-    _validate_private_key_permissions(_private_key_from_pub_path(str(ssh_key_path)))
-    ssh_key = ssh_key_path.read_text(encoding='utf-8').strip()
+    # The keypair of the guest is validated the same way whether it was given
+    # on the command line or taken from the configuration: a default is not a
+    # way around the check.
+    ssh_key = _validate_guest_ssh_keypair(ssh_key_file)
     state_uuid = str(uuid.uuid4())
     instance_id = f"vmctl-{args.name}-{state_uuid[:8]}"
     target_ds = resolve_target_datastore(cfg, args.datastore)
@@ -816,24 +2137,80 @@ def create_vm(args):
     vmx_path = f"{vm_dir}/{args.name}.vmx"
     validate_safe_vm_path(cfg, target_ds, vm_dir, args.name)
 
+    # The disk of the template decides the smallest disk the VM can have:
+    # ESXi grows a disk but never shrinks one, so a request that is smaller
+    # than the disk of the template cannot be satisfied. The capacity is
+    # read before the state of the VM is written and before the VM directory
+    # and the disk exist, so a request that cannot be satisfied leaves
+    # nothing behind.
+    min_disk_gb, min_disk_bytes, capacity_source = template_min_disk_gb(
+        env, t, args.template, src_ds,
+    )
+    if disk_gb < min_disk_gb:
+        # A request that was given on the command line and a disk size that
+        # came from a default are reported differently: the second one is
+        # the configuration that has to be changed.
+        if getattr(args, 'disk_gb', None) is None:
+            requested = (
+                f'the default disk size is {disk_gb}G; '
+                f'set templates.{args.template}.defaults.disk_gb'
+            )
+        else:
+            requested = f'requested {disk_gb}G'
+        raise ValueError(
+            f'template {args.template} requires a disk of at least {min_disk_gb}G '
+            f'({min_disk_bytes} bytes of {capacity_source}); '
+            f'{requested}'
+        )
+
     with acquire_flock(LOCKS / 'quota.lock'):
         _ensure_quota(cfg)
         with acquire_flock(LOCKS / 'vm' / f'{args.name}.lock'):
-            for zone in ('active', 'pending', 'deleted', 'failed'):
-                if _state_path(zone, args.name).exists():
-                    raise RuntimeError(f'vm state already exists in zone={zone} for name={args.name}')
+            # The name is taken when the current incarnation of the name holds
+            # it. A deleted or purged VM does not hold its name: a later VM may
+            # be created with the same name, and it is a different entity.
+            existing = _canonical_by_name(_canonical_entities(), args.name)
+            if existing is not None and existing['phase'] in CURRENT_PHASES:
+                raise RuntimeError(
+                    f"vm state already exists in zone={existing['zone']} for name={args.name}"
+                )
             mac = None
             st = {
                 'vm_name': args.name, 'hostname': hostname, 'state_uuid': state_uuid, 'instance_id': instance_id,
                 'template': args.template, 'template_datastore': src_ds, 'target_datastore': target_ds, 'datastore': target_ds, 'vm_dir': vm_dir, 'vmx_path': vmx_path,
-                'mac': mac, 'vmid': None, 'ip': None, 'status': 'creating', 'created_at': nowz(), 'updated_at': nowz()
+                'mac': mac, 'vmid': None, 'ip': None, 'status': 'creating', 'phase': 'creating',
+                'created_at': nowz(), 'updated_at': nowz()
             }
             json_write_atomic(_state_path('pending', args.name), st)
             try:
+                # The ownership evidence of the VM directory: the directory
+                # must not exist before the create, otherwise the create
+                # could have adopted a directory it did not create, and
+                # vmctl could not prove that the leftovers of a failed
+                # create belong to it. The evidence is kept in the record,
+                # which becomes the failed record. The probe is best effort:
+                # a helper that cannot answer it leaves the ownership
+                # unproven, and the create is not blocked by it.
+                try:
+                    dir_probe = _probe_vm(env, target_ds, args.name)
+                except Exception:
+                    dir_probe = None
+                if dir_probe is None or 'dir' not in dir_probe:
+                    st['vm_dir_origin'] = 'unknown'
+                elif dir_probe.get('dir') == '1':
+                    st['vm_dir_origin'] = 'preexisting'
+                else:
+                    st['vm_dir_origin'] = 'absent'
+
                 run_esxi_helper(env, ['mkdir-vm', target_ds, args.name])
+                if st['vm_dir_origin'] == 'absent':
+                    # The directory did not exist before the create and the
+                    # create created it: the artifacts of this create are
+                    # provably its own.
+                    st['vm_dir_origin'] = 'created'
                 st['status'] = 'dir_created'; st['updated_at'] = nowz(); json_write_atomic(_state_path('pending', args.name), st)
 
-                template_rel_dir = os.path.relpath(t['path'], f"/vmfs/volumes/{src_ds}").replace('\\', '/')
+                template_rel_dir = template_datastore_rel_dir(t, src_ds)
                 if not template_rel_dir.startswith('_templates/'):
                     raise RuntimeError('template_rel_dir must start with _templates/')
                 disk_format = cfg.get('esxi', {}).get('vm_disk_format', 'thin')
@@ -842,37 +2219,17 @@ def create_vm(args):
                 run_esxi_helper(env, ['clone-disk', src_ds, template_rel_dir, t['disk'], target_ds, args.name, disk_format])
                 st['status'] = 'disk_cloned'; st['updated_at'] = nowz(); json_write_atomic(_state_path('pending', args.name), st)
 
-                run_esxi_helper(env, ['expand-disk', target_ds, args.name, str(int(args.disk_gb))])
+                run_esxi_helper(env, ['expand-disk', target_ds, args.name, str(int(disk_gb))])
                 st['status'] = 'disk_resized'; st['updated_at'] = nowz(); json_write_atomic(_state_path('pending', args.name), st)
 
                 template_rel_vmx = f"{template_rel_dir}/{t['vmx']}"
                 allow_minimal = bool((cfg.get('esxi') or {}).get('allow_minimal_vmx_fallback', False))
                 template_vmx_text = None
-                local_tpl = None
                 try:
-                    with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.vmx', delete=False) as tf_tpl:
-                        local_tpl = tf_tpl.name
-
-                    _govc_checked(env, 'datastore.download', [
-                        'datastore.download',
-                        '-ds', src_ds,
-                        template_rel_vmx,
-                        local_tpl,
-                    ])
-
-                    template_vmx_text = pathlib.Path(local_tpl).read_text(
-                        encoding='utf-8',
-                        errors='replace',
-                    )
+                    template_vmx_text = read_datastore_text(env, src_ds, template_rel_vmx, suffix='.vmx')
                 except Exception:
                     if not allow_minimal:
                         raise RuntimeError('template VMX download failed and minimal fallback is disabled')
-                finally:
-                    if local_tpl:
-                        try:
-                            os.unlink(local_tpl)
-                        except OSError:
-                            pass
 
                 cpu_hot_add = str(t.get('cpu_hot_add', True)).strip().lower() in ('1', 'true', 'yes', 'on')
                 memory_hot_add = str(t.get('memory_hot_add', True)).strip().lower() in ('1', 'true', 'yes', 'on')
@@ -881,8 +2238,8 @@ def create_vm(args):
                     vmx = sanitize_or_render_vmx(
                         template_vmx_text,
                         args.name,
-                        args.cpu,
-                        args.ram_mb,
+                        cpu,
+                        ram_mb,
                         args.network,
                         state_uuid,
                         instance_id,
@@ -894,8 +2251,8 @@ def create_vm(args):
                     guest_os = t.get('guest_os') or ('rhel9-64' if args.template == 'alma10' else 'otherLinux64Guest')
                     vmx = render_vmx_minimal(
                         args.name,
-                        args.cpu,
-                        args.ram_mb,
+                        cpu,
+                        ram_mb,
                         args.network,
                         state_uuid,
                         instance_id,
@@ -922,6 +2279,12 @@ def create_vm(args):
                 st['status'] = 'vmx_generated'; st['updated_at'] = nowz(); json_write_atomic(_state_path('pending', args.name), st)
 
                 reg = run_esxi_helper(env, ['register', target_ds, args.name])
+                # The `register` command of the helper relays the output of
+                # `vim-cmd solo/registervm` unchanged, so the VMID is the
+                # last line of that output. This is a deliberate coupling to
+                # the shape of the `vim-cmd` output: the helper does not
+                # rewrite the output of the commands it relays (see the note
+                # on the helper protocol).
                 vmid = reg.stdout.decode('utf-8', errors='replace').strip().splitlines()[-1]
                 if not vmid.isdigit():
                     raise RuntimeError(f'register returned non-numeric VMID: {vmid!r}')
@@ -929,7 +2292,7 @@ def create_vm(args):
                 st['status'] = 'registered'; st['updated_at'] = nowz(); json_write_atomic(_state_path('pending', args.name), st)
 
                 metadata = render_metadata(instance_id, hostname)
-                userdata = render_userdata(args.user, ssh_key)
+                userdata = render_userdata(user, ssh_key)
                 vm_ref = f'/ha-datacenter/vm/{args.name}'
                 _govc_checked(env, 'vm.change', ['vm.change', '-vm', vm_ref,
                                '-e', f'guestinfo.metadata={encode_guestinfo(metadata)}',
@@ -950,116 +2313,442 @@ def create_vm(args):
                     raise RuntimeError('cloud-init ready marker not observed (guestinfo.vmctl.cloudinit_status != ready)')
                 st['status'] = 'cloudinit_done'; st['updated_at'] = nowz(); json_write_atomic(_state_path('pending', args.name), st)
 
-                if not _ssh_ready(ip, args.user, args.ssh_key_file, timeout_sec=300, interval_sec=5):
+                if not _ssh_ready(ip, user, ssh_key_file, timeout_sec=300, interval_sec=5):
                     raise RuntimeError('ssh readiness check failed with injected key')
                 st['status'] = 'ssh_ready'; st['updated_at'] = nowz(); json_write_atomic(_state_path('pending', args.name), st)
 
                 st['mac'] = _refresh_mac_from_esxi(env, args.name)
-                st['status'] = 'ready'; st['updated_at'] = nowz()
+                st['status'] = 'ready'; st['phase'] = 'active'; st['updated_at'] = nowz()
+                # The active record is written before the pending record is
+                # removed: a crash in between leaves both, and the canonical
+                # record of the entity is the active one.
                 json_write_atomic(_state_path('active', args.name), st)
                 os.unlink(_state_path('pending', args.name))
                 audit_log('create', args.name, state_uuid, 'ready', 'ok')
                 print(json.dumps(st, ensure_ascii=False, indent=2))
             except Exception as e:
-                st['status'] = 'failed'; st['updated_at'] = nowz(); st['last_error'] = str(e)
-                json_write_atomic(_state_path('failed', args.name), st)
-                audit_log('create', args.name, state_uuid, st.get('status', 'failed'), 'error', str(e), 'check failed state')
+                # The stage the create reached is kept: it says how far the
+                # provisioning got, which the failed status alone does not.
+                failed_stage = st.get('status') or 'creating'
+                st['status'] = failed_stage
+                st['last_stage'] = failed_stage
+                st['phase'] = 'failed'
+                st['updated_at'] = nowz()
+                st['last_error'] = str(e)
+                # The pending record is moved into the failed zone with a
+                # single rename: the file already holds the failed content,
+                # so a crash leaves either the pending or the failed record -
+                # never no record at all.
+                pending_path = _state_path('pending', args.name)
+                failed_path = _state_path('failed', args.name)
+                json_write_atomic(pending_path, st)
+                failed_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(pending_path, failed_path)
+                audit_log('create', args.name, state_uuid, failed_stage, 'error', str(e), 'check failed state')
                 raise
 
 
 def status_vm(args):
-    zone, p = _find_vm_state(args.name)
-    if not p:
-        raise SystemExit('vm not found in state')
-    st = json_read(p)
-    print(json.dumps({'name': st['vm_name'], 'state_zone': zone, **st}, ensure_ascii=False, indent=2))
+    validate_vm_name(args.name)
+    entity = _canonical_by_name(_canonical_entities(), args.name)
+    if entity is None:
+        # The error of the module, so that it carries the `vmctl: ` prefix
+        # every other error of the tool carries.
+        raise RuntimeError('vm not found in state')
+    st = entity['record']
+    out = {'name': st.get('vm_name') or args.name, 'state_zone': entity['zone'], **st}
+    out['phase'] = entity['phase']
+    # A record that could not be parsed stays visible in the output.
+    out['state_error'] = entity['error']
+    print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
 def list_vms(args):
-    zones = ['active']
+    # The filters select on the phase of the canonical record of an entity.
+    # The purge receipt is indexed in the failed zone, so `--failed` keeps
+    # showing it, and `--deleted` keeps showing the tombstones.
     if args.all:
-        zones = ['active', 'pending', 'deleted', 'failed']
+        phases = None
     elif args.deleted:
-        zones = ['deleted']
+        # A tombstone that is being purged is still a tombstone.
+        phases = ('deleted', 'purging')
     elif args.pending:
-        zones = ['pending']
+        phases = ('creating',)
     elif args.failed:
-        zones = ['failed']
-    out = []
-    for z in zones:
-        for f in sorted((STATE / z).glob('*.json')):
-            st = json_read(f)
-            out.append({'zone': z, 'vm_name': st.get('vm_name'), 'status': st.get('status'), 'ip': st.get('ip'), 'mac': st.get('mac'), 'state_uuid': st.get('state_uuid')})
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+        phases = ('failed', 'purged')
+    else:
+        phases = ('active', 'deleting')
+    rows = []
+    for entity in _canonical_entities():
+        if phases is not None and entity['phase'] not in phases:
+            continue
+        st = entity['record']
+        rows.append((entity['key'], {
+            'zone': entity['zone'],
+            'vm_name': st.get('vm_name'),
+            'status': st.get('status'),
+            'ip': st.get('ip'),
+            'mac': st.get('mac'),
+            'state_uuid': st.get('state_uuid'),
+            'phase': entity['phase'],
+            # A record that could not be parsed stays visible in the output.
+            'state_error': entity['error'],
+        }))
+    rows.sort(key=lambda item: (str(item[1]['vm_name'] or ''), item[0]))
+    print(json.dumps([row for _key, row in rows], ensure_ascii=False, indent=2))
 
 
 def _is_protected(cfg, name):
     return name in set(cfg.get('protected_vms', []))
 
 
+# --- the delete and the purge transitions -------------------------------------
+#
+# A delete is a sequence of destructive steps: unregister the VM, move its
+# directory to the trash, write the tombstone. The intent of the delete is
+# persisted before the first destructive step, together with the tombstone
+# name the delete decided, so that a retry after a failure resumes the delete
+# instead of starting a new one - and so that the retry moves the directory
+# to the tombstone of the first attempt.
+#
+# The stage of a delete says how far it got: the VM is still registered, it
+# is unregistered but its directory is still in place, or its directory was
+# moved to the trash. The stage is the `status` of the record, like the
+# status of the create is the step it reached; the phase of the record stays
+# `deleting` until the tombstone replaces it.
+
+# The stages of a delete, in the order they are reached.
+DELETE_STAGES = ('registered', 'unregistered', 'moved')
+
+
+def _probe_vm(env, datastore, vm_name):
+    """The read-only probe of the VM directory, its registration and its power state.
+
+    The probe reports the presence of the VM directory, whether the VM is
+    registered and whether the host reports it as powered on, as `key=value`
+    pairs on one line. It reports None when the probe could not be run, and
+    also when it did not report a result the client can use: a helper that
+    exits 0 without a parsable answer has not probed anything.
+    """
+    cp = run_esxi_helper(env, ['probe-vm', datastore, vm_name], check=False)
+    if cp.returncode != 0:
+        return None
+    raw = cp.stdout
+    text = raw.decode('utf-8', errors='replace') if isinstance(raw, (bytes, bytearray)) else str(raw or '')
+    fields = {}
+    for token in text.split():
+        key, sep, value = token.partition('=')
+        if sep:
+            fields[key] = value
+    # Every caller needs to know whether the VM directory is there, so a
+    # probe that does not say it has not reported a usable result.
+    if fields.get('dir') not in ('0', '1'):
+        return None
+    return fields
+
+
+def _registration_state(probe):
+    """The registration state a probe reports.
+
+    `registered`, `unregistered` or `unknown`: the probe reads the same
+    inventory as `getallvms`, and that inventory can be unreadable.
+    """
+    registered = (probe or {}).get('registered')
+    if registered == '1':
+        return 'registered'
+    if registered == '0':
+        return 'unregistered'
+    return 'unknown'
+
+
+def _vm_registration_state(env, datastore, vm_name):
+    """Whether the VM is still registered on the host."""
+    return _registration_state(_probe_vm(env, datastore, vm_name))
+
+
+def _vm_powered_on(env, vmid, strict=True):
+    """Whether the host reports the VM as powered on.
+
+    The `power-state` command of the helper relays the output of
+    `vim-cmd vmsvc/power.getstate` unchanged, so the state is read from
+    its text. This is a deliberate coupling to the shape of the `vim-cmd`
+    output, the same one the VMID parse of the `register` command depends
+    on: those two commands of the helper do not report a result of their
+    own, they relay the tool's output (see the note on the helper
+    protocol).
+
+    With `strict=False` the answer is None when the host cannot report the
+    power state, which is the case for a VM that is not registered any more.
+    """
+    if strict:
+        pwr = run_esxi_helper(env, ['power-state', str(vmid)])
+        text = pwr.stdout.decode('utf-8', errors='replace')
+    else:
+        cp = run_esxi_helper(env, ['power-state', str(vmid)], check=False)
+        if cp.returncode != 0:
+            return None
+        text = cp.stdout.decode('utf-8', errors='replace')
+    return 'Powered on' in text or 'powered on' in text.lower()
+
+
+def _delete_stage(record):
+    """The stage a delete reached, as the record carries it.
+
+    A record of the `deleting` phase that carries no stage is read as the
+    first stage: the delete is continued from there, and every step of it is
+    idempotent.
+    """
+    stage = record.get('status') if isinstance(record, dict) else None
+    if stage in DELETE_STAGES:
+        return stage
+    return DELETE_STAGES[0]
+
+
+def _continue_delete(env, st, record_path, vm_name, target_ds, deleted_name, stage, registration, powered_on):
+    """The destructive steps of a delete, from the stage it reached.
+
+    The record on disk is updated after every step, so that a failure leaves
+    a record that says how far the delete got. The move of the directory is
+    idempotent: a retry after a dropped connection reaches the state where
+    the tombstone is already there.
+
+    `registration` says whether the VM is still registered, and `powered_on`
+    whether it is running. The caller reads both before the delete starts, so
+    that a delete that is refused leaves the VM untouched.
+    """
+    if stage == 'registered':
+        if registration != 'unregistered':
+            vmid = st.get('vmid')
+            if vmid is None:
+                raise RuntimeError('deleting record is missing the vmid')
+            if powered_on:
+                run_esxi_helper(env, ['power-off', str(vmid)])
+                if not _wait_powered_off(env, vmid, timeout_sec=180, interval_sec=3):
+                    raise RuntimeError('power-off timeout: unregister/soft-delete skipped; use emergency/manual flow')
+            run_esxi_helper(env, ['unregister', str(vmid)])
+        stage = 'unregistered'
+        st['status'] = stage
+        st['updated_at'] = nowz()
+        json_write_atomic(record_path, st)
+    if stage != 'moved':
+        # The helper reports the outcome of the move as a status; the
+        # boundary to the helper rejects an answer it does not understand.
+        run_esxi_helper(env, ['soft-delete', target_ds, vm_name, deleted_name])
+        stage = 'moved'
+        st['status'] = stage
+        st['updated_at'] = nowz()
+        json_write_atomic(record_path, st)
+    return st, stage
+
+
+def _remove_state_record(path):
+    """Remove a state record.
+
+    A record that is already gone is not an error. Any other failure is
+    reported with a short message: the record that is left behind is
+    superseded by a newer one, so the entity keeps its canonical record.
+    """
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(f'could not remove the state record {path}: {exc}') from None
+
+
+def _write_tombstone(st, record_path, deleted_name, deleted_path):
+    """Write the tombstone of a deleted VM and remove the deleting record.
+
+    The tombstone is written before the deleting record is removed: a crash
+    in between leaves both records, and the canonical record of the entity is
+    the tombstone.
+    """
+    tomb = dict(st)
+    tomb['status'] = 'deleted'
+    tomb['phase'] = 'deleted'
+    tomb['deleted_name'] = deleted_name
+    tomb['deleted_path'] = deleted_path
+    tomb['updated_at'] = nowz()
+    json_write_atomic(_state_path('deleted', deleted_name), tomb)
+    _remove_state_record(record_path)
+    return tomb
+
+
+def _retire_entity_records(state_uuid, zones, phases):
+    """Remove the records of an entity that a newer record replaced.
+
+    A crash between the write of the newer record and the removal of the
+    older one leaves both. The newer record is the canonical record of the
+    entity, so the older one is garbage.
+    """
+    retired = []
+    if not state_uuid:
+        return retired
+    key = 'uuid:' + str(state_uuid)
+    for zone, path, st, _error in _state_records():
+        if zone not in zones:
+            continue
+        if _entity_key(st, zone, path) != key:
+            continue
+        if _record_phase(zone, st, path) not in phases:
+            continue
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            continue
+        retired.append(path)
+    return retired
+
+
 def delete_vm(args):
+    validate_vm_name(args.name)
     cfg = load_config(); env = load_env()
     helper_preflight_ok(env)
-    validate_vm_name(args.name)
     with acquire_flock(LOCKS / 'vm' / f'{args.name}.lock'):
         with acquire_flock(LOCKS / 'delete.lock'):
-            p = _state_path('active', args.name)
-            if not p.exists():
-                raise RuntimeError('active state not found')
-            st = json_read(p)
+            # The VM is resolved through the canonical reader: the record of
+            # the entity is the one that holds the name, whatever zone it
+            # lives in. A VM that was deleted already is a historical
+            # incarnation of the name and does not hold it any more.
+            entity = _canonical_by_name(_canonical_entities(), args.name)
+            if entity is None:
+                raise RuntimeError('vm not found in state')
+            if entity['phase'] in HISTORICAL_PHASES:
+                # The delete converged already. A second delete must not fail
+                # and must not create a second tombstone; it only retires the
+                # deleting record a crash left behind.
+                record = dict(entity['record'])
+                _retire_entity_records(record.get('state_uuid'), ('active',), ('deleting',))
+                record['delete_status'] = 'already_deleted'
+                print(json.dumps(record, ensure_ascii=False, indent=2))
+                return
+            if entity['phase'] not in ('active', 'deleting'):
+                # A VM that is being created, or one that failed, cannot be
+                # deleted: the leftovers of a failed create are reconciled by
+                # the recovery, not by the delete.
+                raise RuntimeError(f"vm not deletable in phase {entity['phase']}")
             if _is_protected(cfg, args.name):
                 raise RuntimeError('protected VM cannot be deleted')
+            st = dict(entity['record'])
             target_ds = st.get('target_datastore') or st.get('datastore')
             if not target_ds:
                 raise RuntimeError('state missing target datastore')
             validate_safe_vm_path(cfg, target_ds, st['vm_dir'], args.name)
-            pwr = run_esxi_helper(env, ['power-state', str(st['vmid'])])
-            power = pwr.stdout.decode('utf-8', errors='replace')
-            on = 'Powered on' in power or 'powered on' in power.lower()
-            if on and not args.force:
-                raise RuntimeError('VM powered on, use --force')
-            if on and args.force:
-                run_esxi_helper(env, ['power-off', str(st['vmid'])])
-                if not _wait_powered_off(env, st['vmid'], timeout_sec=180, interval_sec=3):
-                    raise RuntimeError('power-off timeout: unregister/soft-delete skipped; use emergency/manual flow')
-            run_esxi_helper(env, ['unregister', str(st['vmid'])])
-            ts = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')
-            del_name = f"{args.name}-{ts}"
             ds_cfg = validate_datastore(cfg, target_ds)
-            deleted_dir = ds_cfg.get('deleted_dir', '_deleted')
-            del_path = f"{ds_cfg['path']}/{deleted_dir}/{del_name}"
-            validate_safe_deleted_path(cfg, target_ds, del_path, del_name)
-            run_esxi_helper(env, ['soft-delete', target_ds, args.name, del_name])
-            tomb = dict(st)
-            tomb['status'] = 'deleted'
-            tomb['deleted_name'] = del_name
-            tomb['deleted_path'] = del_path
-            tomb['updated_at'] = nowz()
-            json_write_atomic(_state_path('deleted', del_name), tomb)
-            os.unlink(p)
+            record_path = entity['path']
+            resuming = entity['phase'] == 'deleting'
+
+            if resuming:
+                # The delete was started before: it is continued with the
+                # tombstone name it decided, so that the retry moves the
+                # directory to the tombstone of the first attempt.
+                deleted_name = st.get('deleted_name')
+                deleted_path = st.get('deleted_path')
+                started_at = st.get('delete_started_at')
+                if not deleted_name or not deleted_path:
+                    raise RuntimeError('deleting record is missing the tombstone name')
+                validate_deleted_name(deleted_name)
+                validate_safe_deleted_path(cfg, target_ds, deleted_path, deleted_name)
+                stage = _delete_stage(st)
+            else:
+                ts = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')
+                deleted_name = f'{args.name}-{ts}'
+                deleted_path = f"{ds_cfg['path']}/{ds_cfg.get('deleted_dir', '_deleted')}/{deleted_name}"
+                validate_deleted_name(deleted_name)
+                validate_safe_deleted_path(cfg, target_ds, deleted_path, deleted_name)
+                started_at = nowz()
+                stage = DELETE_STAGES[0]
+
+            # Whether the VM is still registered decides if it has to be
+            # powered off and unregistered. A delete that was started before
+            # may have unregistered it already.
+            registration = 'registered'
+            powered_on = False
+            if stage == 'registered':
+                if resuming:
+                    registration = _vm_registration_state(env, target_ds, args.name)
+                if registration != 'unregistered':
+                    # The power state is read before the delete intent is
+                    # persisted: a delete that is refused because the VM is
+                    # running leaves the VM untouched.
+                    powered_on = _vm_powered_on(env, st.get('vmid'), strict=not resuming)
+                    if powered_on and not args.force:
+                        raise RuntimeError('VM powered on, use --force')
+
+            # The delete intent is persisted before the first destructive
+            # step: the phase, the stage the delete reached, the tombstone it
+            # moves the directory to and the time it started.
+            st['phase'] = 'deleting'
+            st['status'] = stage
+            st['deleted_name'] = deleted_name
+            st['deleted_path'] = deleted_path
+            st['delete_started_at'] = started_at
+            st['updated_at'] = nowz()
+            json_write_atomic(record_path, st)
+
+            st, stage = _continue_delete(
+                env, st, record_path, args.name, target_ds, deleted_name,
+                stage, registration, powered_on,
+            )
+            tomb = _write_tombstone(st, record_path, deleted_name, deleted_path)
             audit_log('delete', args.name, st['state_uuid'], 'deleted', 'ok')
             print(json.dumps(tomb, ensure_ascii=False, indent=2))
 
 
 def purge_vm(args):
+    validate_deleted_name(args.name)
     cfg = load_config(); env = load_env()
     helper_preflight_ok(env)
-    validate_vm_name(args.name)
     with acquire_flock(LOCKS / 'delete.lock'):
-        p = _state_path('deleted', args.name)
-        if not p.exists():
+        # The tombstone is resolved through the canonical reader: the record
+        # of the entity is the tombstone, or the purge receipt that replaced
+        # it.
+        entity = _canonical_tombstone(_canonical_entities(), args.name)
+        if entity is None:
             raise RuntimeError('deleted tombstone not found')
-        st = json_read(p)
+        if entity['phase'] == 'purged':
+            # The purge converged already: the receipt is the only record of
+            # the entity. A second purge must not fail and must not write a
+            # second receipt.
+            record = dict(entity['record'])
+            _retire_entity_records(record.get('state_uuid'), ('deleted',), ('purging', 'deleted'))
+            print(json.dumps({'purged': args.name, 'purge_status': 'already_purged'}, ensure_ascii=False))
+            return
+        st = dict(entity['record'])
         target_ds = st.get('target_datastore') or st.get('datastore')
         if not target_ds:
             raise RuntimeError('tombstone missing target datastore')
-        validate_safe_deleted_path(cfg, target_ds, st['deleted_path'], st.get('deleted_name'))
-        run_esxi_helper(env, ['purge', target_ds, st['deleted_name']])
-        st['status'] = 'purged'; st['updated_at'] = nowz()
-        json_write_atomic(_state_path('failed', args.name + '.purged'), st)
-        os.unlink(p)
-        audit_log('purge', st['vm_name'], st['state_uuid'], 'purged', 'ok')
-        print(json.dumps({'purged': args.name}, ensure_ascii=False))
+        # The name the operator gave is the name of the tombstone. The path
+        # of the tombstone comes from the record, and it has to name the same
+        # tombstone.
+        deleted_name = args.name
+        ds_cfg = validate_datastore(cfg, target_ds)
+        deleted_path = st.get('deleted_path') or f"{ds_cfg['path']}/{ds_cfg.get('deleted_dir', '_deleted')}/{deleted_name}"
+        validate_safe_deleted_path(cfg, target_ds, deleted_path, deleted_name)
+
+        # The purge intent is persisted before the destructive step: the
+        # phase says that the purge of this tombstone is in flight.
+        st['phase'] = 'purging'
+        st['status'] = 'purging'
+        st['updated_at'] = nowz()
+        json_write_atomic(entity['path'], st)
+
+        cp = run_esxi_helper(env, ['purge', target_ds, deleted_name])
+        # The boundary to the helper rejects an answer it does not
+        # understand, so the status is one of the two the helper reports.
+        status = _helper_status(cp)
+
+        # The receipt is written before the tombstone record is removed: a
+        # crash in between leaves both records, and the canonical record of
+        # the entity is the receipt.
+        receipt = dict(st)
+        receipt['status'] = 'purged'
+        receipt['phase'] = 'purged'
+        receipt['updated_at'] = nowz()
+        json_write_atomic(_state_path('failed', args.name + '.purged'), receipt)
+        _remove_state_record(entity['path'])
+        audit_log('purge', st.get('vm_name'), st.get('state_uuid'), 'purged', 'ok')
+        print(json.dumps({'purged': args.name, 'purge_status': status or 'purged'}, ensure_ascii=False))
 
 
 def recover_vm(args):
@@ -1071,14 +2760,22 @@ def recover_vm(args):
     try:
         inventory = _inventory_from_getallvms(cfg, env, warnings=inv_warnings)
     except Exception as e:
+        # The inventory is the only source of the recovery. Without it nothing
+        # was reconciled, so the command must not report success.
         print(json.dumps({'dry_run': not apply, 'actions': [{'action': 'getallvms_failed', 'error': str(e)}]}, ensure_ascii=False, indent=2))
-        return
+        raise SystemExit(2)
 
     actions.extend(inv_warnings)
 
     for vm in inventory:
         vm_name = vm['vm_name']
         if args.vm and vm_name != args.vm:
+            continue
+
+        try:
+            _validate_safe_leaf_name(vm_name, 'vm name')
+        except ValueError as e:
+            actions.append({'vm_name': vm_name, 'vmid': vm.get('vmid'), 'action': 'manual_review', 'reason': 'unsafe_vm_name', 'error': str(e)})
             continue
 
         if not vm.get('ds_name'):
@@ -1104,81 +2801,1245 @@ def recover_vm(args):
             actions.append({'vm_name': vm_name, 'vmid': vm.get('vmid'), 'action': 'manual_review', 'reason': 'name_mismatch', 'marker_name': markers.get('name')})
             continue
 
-        state_uuid = markers['state_uuid']
-        instance_id = markers['instance_id']
+        # Recovery reconciles one VM at a time and takes the same per-VM lock
+        # as create and delete, so it cannot race them. Only the per-VM lock is
+        # taken: a global lock would be taken in the other order by create and
+        # delete, and could deadlock against them.
+        with acquire_flock(LOCKS / 'vm' / f'{vm_name}.lock'):
+            # The state is read under the lock, so the reconciliation works on
+            # the state as it is while the VM is held.
+            try:
+                actions.extend(_recover_one_vm(env, vm, markers, _canonical_entities(), apply))
+            except Exception as e:
+                # A failure of one VM is collected into the action list: the
+                # report of the recovery must not be lost because one of the
+                # actions failed.
+                actions.append({
+                    'vm_name': vm_name, 'vmid': vm.get('vmid'), 'action': 'manual_review',
+                    'reason': 'recovery_action_failed', 'error': str(e),
+                })
 
-        active_st, active_f = _find_state_by_uuid_in_zone('active', state_uuid)
-        pending_st, pending_f = _find_state_by_uuid_in_zone('pending', state_uuid)
-        deleted_st, deleted_f = _find_state_by_uuid_in_zone('deleted', state_uuid)
-        failed_st, failed_f = _find_state_by_uuid_in_zone('failed', state_uuid)
-
-        if active_st and active_st.get('vm_name') != vm_name:
-            actions.append({'vm_name': vm_name, 'vmid': vm.get('vmid'), 'action': 'manual_review', 'reason': 'state_uuid_in_active_other_vm', 'conflict_file': active_f})
+    # A delete that was interrupted leaves the record of the VM in the
+    # `deleting` phase. The VM is usually not registered any more, so it does
+    # not show up in the inventory at all: the state is what the recovery
+    # reads for it.
+    for entity in _canonical_entities():
+        if entity['phase'] != 'deleting':
             continue
-        if pending_st:
-            actions.append({'vm_name': vm_name, 'vmid': vm.get('vmid'), 'action': 'skip', 'reason': 'state_uuid_in_pending', 'conflict_file': pending_f})
+        vm_name = (entity['record'] or {}).get('vm_name')
+        if args.vm and vm_name != args.vm:
             continue
-        if deleted_st and deleted_st.get('vm_name') != vm_name:
-            actions.append({'vm_name': vm_name, 'vmid': vm.get('vmid'), 'action': 'manual_review', 'reason': 'state_uuid_in_deleted_other_vm', 'conflict_file': deleted_f})
+        if not vm_name:
+            actions.append({'action': 'manual_review', 'reason': 'delete_record_incomplete', 'state_path': str(entity['path'])})
             continue
-        if failed_st and failed_st.get('vm_name') != vm_name:
-            actions.append({'vm_name': vm_name, 'vmid': vm.get('vmid'), 'action': 'manual_review', 'reason': 'failed_state_uuid_name_conflict', 'conflict_file': failed_f})
-            continue
-
-        zone, existing_path = _find_vm_state(vm_name)
-        if zone == 'active' and existing_path:
-            actions.append({'vm_name': vm_name, 'vmid': vm.get('vmid'), 'action': 'skip', 'reason': 'already_active', 'state_path': str(existing_path)})
-            continue
-
-        act = {
-            'action': 'restore_active_from_marker',
-            'vm_name': vm_name,
-            'vmid': vm.get('vmid'),
-            'state_uuid': state_uuid,
-            'instance_id': instance_id,
-            'source': 'guestinfo marker' + (' + failed state' if failed_st else ''),
-            'target': str(_state_path('active', vm_name)),
-        }
-        actions.append(act)
-
-        if not apply:
-            continue
-
-        rec = {
-            'vm_name': vm_name,
-            'hostname': vm_name,
-            'state_uuid': state_uuid,
-            'instance_id': instance_id,
-            'template': (failed_st or {}).get('template'),
-            'template_datastore': (failed_st or {}).get('template_datastore'),
-            'target_datastore': vm.get('ds_name'),
-            'datastore': vm.get('ds_name'),
-            'vm_dir': vm.get('vm_dir'),
-            'vmx_path': vm.get('vmx_path'),
-            'mac': None,
-            'vmid': vm.get('vmid'),
-            'ip': None,
-            'status': 'active',
-            'created_at': (failed_st or {}).get('created_at') or nowz(),
-            'updated_at': nowz(),
-        }
-
         try:
-            ipcp = _govc_checked(env, 'vm.ip', ['vm.ip', '-v4', vm_name])
-            ip = (ipcp.stdout or '').strip().splitlines()
-            rec['ip'] = ip[-1].strip() if ip else None
-        except Exception:
-            pass
-        try:
-            rec['mac'] = _refresh_mac_from_esxi(env, vm_name)
-        except Exception:
-            pass
-
-        rec['status'] = 'ready' if rec.get('ip') else 'powered_on'
-        json_write_atomic(_state_path('active', vm_name), rec)
+            _validate_safe_leaf_name(vm_name, 'vm name')
+        except ValueError as e:
+            actions.append({'vm_name': vm_name, 'action': 'manual_review', 'reason': 'unsafe_vm_name', 'error': str(e)})
+            continue
+        with acquire_flock(LOCKS / 'vm' / f'{vm_name}.lock'):
+            try:
+                actions.extend(_recover_delete(env, cfg, entity, apply))
+            except Exception as e:
+                # The record of the VM is kept and the failure is reported in
+                # the action list, so that the report of the recovery is not
+                # lost because one of the actions failed.
+                actions.append({
+                    'vm_name': vm_name, 'action': 'manual_review',
+                    'reason': 'delete_resume_failed', 'error': str(e),
+                    'state_path': str(entity['path']),
+                })
 
     print(json.dumps({'dry_run': not apply, 'actions': actions}, ensure_ascii=False, indent=2))
 
+
+def _delete_failure_reason(error, probe):
+    """Why a delete could not be continued.
+
+    The reason is derived from the structured output of the probe: the
+    power state the host reports for the VM, and whether the VM directory
+    is still there. The three outcomes the helper can refuse a move for
+    are told apart this way:
+
+    * the host reports the VM as powered on: it has to be powered off
+      before it can be deleted;
+    * the VM directory is still there: the tombstone is there as well,
+      because the helper refuses to move a directory that would hide one
+      of the two copies;
+    * the VM directory is gone: the tombstone is gone as well, so the
+      move did not happen.
+
+    The wording of the helper's error message is only consulted when the
+    probe says nothing about the VM. A change of that wording on the far
+    side therefore cannot change the classification, and the message can
+    only refine the reason of a case the probe cannot decide.
+    """
+    probe = probe or {}
+    if probe.get('powered') == 'on':
+        return 'vm_powered_on'
+    if probe.get('dir') == '0':
+        return 'delete_source_missing'
+    if probe.get('dir') == '1':
+        return 'delete_ambiguous'
+    # The probe says nothing about the VM, so the message of the helper is
+    # the last thing that can be read.
+    text = str(error)
+    if 'powered on' in text:
+        return 'vm_powered_on'
+    if 'ambiguous delete state' in text:
+        return 'delete_ambiguous'
+    if 'vm dir not found' in text:
+        return 'delete_source_missing'
+    return 'delete_failed'
+
+
+def _recover_delete(env, cfg, entity, apply):
+    """Continue the delete of an entity whose canonical record is `deleting`.
+
+    The stage the record carries can lag reality by one step: a dropped
+    connection during the move leaves the caller unable to tell whether the
+    move happened. The actual state is therefore taken from the host: the
+    probe says whether the VM is still registered and whether its directory
+    is still there, and the idempotent `soft-delete` converges the move.
+
+    A delete that cannot be completed is reported for manual review and keeps
+    its record: the entity is never dropped.
+    """
+    record = entity['record']
+    vm_name = record.get('vm_name')
+    deleted_name = record.get('deleted_name')
+    deleted_path = record.get('deleted_path')
+    state_uuid = record.get('state_uuid')
+    target_ds = record.get('target_datastore') or record.get('datastore')
+    stage = _delete_stage(record)
+    actions = []
+
+    if not vm_name or not deleted_name or not target_ds:
+        actions.append({
+            'vm_name': vm_name, 'action': 'manual_review',
+            'reason': 'delete_record_incomplete', 'state_path': str(entity['path']),
+        })
+        return actions
+
+    probe = _probe_vm(env, target_ds, vm_name) or {}
+    registration = _registration_state(probe)
+    action = {
+        'action': 'resume_delete',
+        'vm_name': vm_name,
+        'state_uuid': state_uuid,
+        'deleted_name': deleted_name,
+        'deleted_path': deleted_path,
+        'stage': stage,
+        'vm_dir_present': probe.get('dir'),
+        'registered': probe.get('registered'),
+        'state_path': str(entity['path']),
+    }
+    actions.append(action)
+    if not apply:
+        return actions
+
+    try:
+        powered_on = None
+        if registration != 'unregistered':
+            powered_on = _vm_powered_on(env, record.get('vmid'), strict=False)
+            if powered_on:
+                # The recovery does not change the power state of a VM.
+                raise RuntimeError('VM powered on')
+        st, _stage = _continue_delete(
+            env, dict(record), entity['path'], vm_name, target_ds, deleted_name,
+            stage, registration, powered_on,
+        )
+        _write_tombstone(st, entity['path'], deleted_name, deleted_path)
+    except RuntimeError as exc:
+        actions.append({
+            'vm_name': vm_name, 'action': 'manual_review',
+            'reason': _delete_failure_reason(exc, probe),
+            'error': str(exc),
+            'state_path': str(entity['path']),
+        })
+        return actions
+
+    action['result'] = 'deleted'
+    action['target'] = str(_state_path('deleted', deleted_name))
+    audit_log('recover', vm_name, state_uuid, 'deleted', 'ok')
+    return actions
+
+
+def _target_record_conflict(target_path, state_uuid, vm_name, vmid):
+    """The conflict of the record that holds the path of the active record.
+
+    The record of a VM is written under the name of the VM, at
+    `active/<name>.json`. A record that already holds that path and belongs
+    to another entity is never overwritten: it is the only record that
+    entity has, and the recovery does not know which of the two entities is
+    the right one. The conflict is reported and the record is left alone.
+
+    The record of the entity itself is not a conflict: that is the record
+    the recovery replaces, and its content is carried over into the new one.
+
+    A record that cannot be read is a conflict as well: the recovery cannot
+    prove that it belongs to the entity it is reconciling.
+    """
+    if not target_path.exists():
+        return None
+    record, error = _read_state_record(target_path)
+    if record.get('state_uuid') == state_uuid:
+        return None
+    action = {
+        'vm_name': vm_name, 'vmid': vmid, 'action': 'manual_review',
+        'reason': 'state_uuid_mismatch_with_target_record',
+        'phase': _record_phase('active', record, target_path),
+        'record_state_uuid': record.get('state_uuid'),
+        'state_path': str(target_path),
+    }
+    if error:
+        action['error'] = error
+    return action
+
+
+def _recover_one_vm(env, vm, markers, entities, apply):
+    """Reconcile one VM from its guestinfo markers.
+
+    Returns the actions taken for that VM.
+    """
+    vm_name = vm['vm_name']
+    vmid = vm.get('vmid')
+    state_uuid = markers['state_uuid']
+    instance_id = markers['instance_id']
+    actions = []
+
+    active_st, active_f = _find_state_by_uuid_in_zone('active', state_uuid)
+    pending_st, pending_f = _find_state_by_uuid_in_zone('pending', state_uuid)
+    deleted_st, deleted_f = _find_state_by_uuid_in_zone('deleted', state_uuid)
+    failed_st, failed_f = _find_state_by_uuid_in_zone('failed', state_uuid)
+
+    if active_st and active_st.get('vm_name') != vm_name:
+        actions.append({'vm_name': vm_name, 'vmid': vmid, 'action': 'manual_review', 'reason': 'state_uuid_in_active_other_vm', 'conflict_file': active_f})
+        return actions
+    if deleted_st and deleted_st.get('vm_name') != vm_name:
+        actions.append({'vm_name': vm_name, 'vmid': vmid, 'action': 'manual_review', 'reason': 'state_uuid_in_deleted_other_vm', 'conflict_file': deleted_f})
+        return actions
+    if failed_st and failed_st.get('vm_name') != vm_name:
+        actions.append({'vm_name': vm_name, 'vmid': vmid, 'action': 'manual_review', 'reason': 'failed_state_uuid_name_conflict', 'conflict_file': failed_f})
+        return actions
+    if pending_st and pending_st.get('vm_name') != vm_name:
+        # A pending record of a *different* VM with the same state_uuid is a
+        # uuid collision. The pending record of *this* VM is the stale half of
+        # a failed create (issue #19) and must not block the recovery.
+        actions.append({'vm_name': vm_name, 'vmid': vmid, 'action': 'manual_review', 'reason': 'state_uuid_in_pending_other_vm', 'conflict_file': pending_f})
+        return actions
+
+    # The canonical record of the entity decides whether the VM is reconciled
+    # already. A pending record of the same VM does not: it is the stale half
+    # of a failed create, and it is the record this recovery reconciles.
+    canonical = _canonical_by_uuid(entities, state_uuid)
+    if canonical is not None and canonical['phase'] == 'active':
+        actions.append({'vm_name': vm_name, 'vmid': vmid, 'action': 'skip', 'reason': 'already_active', 'state_path': str(canonical['path'])})
+        return actions
+
+    # A deleted or purged VM must not be resurrected: the operator deleted
+    # it, so the recovery reports it instead of writing an active record.
+    if canonical is not None and canonical['phase'] in HISTORICAL_PHASES:
+        actions.append({
+            'vm_name': vm_name, 'vmid': vmid, 'action': 'manual_review',
+            'reason': 'state_uuid_deleted_or_purged', 'phase': canonical['phase'],
+            'state_path': str(canonical['path']),
+        })
+        return actions
+
+    # A VM that is being deleted must not be resurrected either: the delete
+    # is continued by the delete pass of the recovery, not undone here.
+    if canonical is not None and canonical['phase'] == 'deleting':
+        actions.append({
+            'vm_name': vm_name, 'vmid': vmid, 'action': 'skip',
+            'reason': 'delete_in_progress', 'phase': canonical['phase'],
+            'state_path': str(canonical['path']),
+        })
+        return actions
+
+    # An active VM of the same name is reconciled already, even when it is a
+    # different entity. The record of the VM is written under the name of the
+    # VM, so a live VM of that name must not be overwritten.
+    active_name = _active_entity_by_name(entities, vm_name)
+    if active_name is not None:
+        actions.append({'vm_name': vm_name, 'vmid': vmid, 'action': 'skip', 'reason': 'already_active', 'state_path': str(active_name['path'])})
+        return actions
+
+    # The path the record is written to has to be free. Every phase that
+    # holds the name lives at `active/<name>.json`: a record in the
+    # `deleting` phase lives in the active zone, at the very path the
+    # recovery writes. A record of another entity that holds that path is
+    # not overwritten, it is reported.
+    target_path = _state_path('active', vm_name)
+    conflict = _target_record_conflict(target_path, state_uuid, vm_name, vmid)
+    if conflict is not None:
+        actions.append(conflict)
+        return actions
+
+    act = {
+        'action': 'restore_active_from_marker',
+        'vm_name': vm_name,
+        'vmid': vmid,
+        'state_uuid': state_uuid,
+        'instance_id': instance_id,
+        'source': 'guestinfo marker' + (' + failed state' if failed_st else ''),
+        'target': str(target_path),
+    }
+
+    if not apply:
+        actions.append(act)
+        return actions
+
+    # The record the recovery replaces is the base of the new active record:
+    # its template, its creation time and its failure history are carried
+    # over before the replaced record is retired.
+    base = dict(canonical['record']) if canonical is not None else {}
+    rec = {
+        **base,
+        'vm_name': vm_name,
+        'hostname': base.get('hostname') or vm_name,
+        'state_uuid': state_uuid,
+        'instance_id': instance_id,
+        'template': base.get('template'),
+        'template_datastore': base.get('template_datastore'),
+        'target_datastore': vm.get('ds_name'),
+        'datastore': vm.get('ds_name'),
+        'vm_dir': vm.get('vm_dir'),
+        'vmx_path': vm.get('vmx_path'),
+        'mac': None,
+        'vmid': vmid,
+        'ip': None,
+        'status': 'active',
+        'phase': 'active',
+        'created_at': base.get('created_at') or nowz(),
+        'updated_at': nowz(),
+    }
+    rec['failure_history'] = _failure_history(base)
+
+    try:
+        ipcp = _govc_checked(env, 'vm.ip', ['vm.ip', '-v4', vm_name])
+        ip = (ipcp.stdout or '').strip().splitlines()
+        rec['ip'] = ip[-1].strip() if ip else None
+    except Exception:
+        pass
+    try:
+        rec['mac'] = _refresh_mac_from_esxi(env, vm_name)
+    except Exception:
+        pass
+
+    rec['status'] = 'ready' if rec.get('ip') else 'powered_on'
+    rec['updated_at'] = nowz()
+
+    # The path has to be free when the record is written: the calls to the
+    # host above took time, and the state can have changed in between.
+    conflict = _target_record_conflict(target_path, state_uuid, vm_name, vmid)
+    if conflict is not None:
+        actions.append(conflict)
+        return actions
+
+    actions.append(act)
+    try:
+        json_write_atomic(target_path, rec)
+    except (OSError, RuntimeError) as exc:
+        # A failed write is collected into the action list: the operator
+        # still gets the machine-readable report of the recovery.
+        actions.append({
+            'vm_name': vm_name, 'vmid': vmid, 'action': 'manual_review',
+            'reason': 'active_record_write_failed', 'error': str(exc),
+            'state_path': str(target_path),
+        })
+        return actions
+
+    # The replaced records are retired only now that the active record is
+    # committed: a failure before this point leaves the recoverable record.
+    retired = _retire_superseded_records(state_uuid, vm_name)
+    if retired:
+        act['retired_state_files'] = [str(p) for p in retired]
+
+    audit_log('recover', vm_name, state_uuid, rec['status'], 'ok')
+    return actions
+
+
+def _failure_history(base):
+    """The failure history carried over from the record a recovery replaces.
+
+    A VM that failed more than once keeps the record of every failure.
+    """
+    history = base.get('failure_history')
+    history = list(history) if isinstance(history, list) else []
+    stage = base.get('last_stage')
+    if not stage and base.get('status') not in (None, 'failed'):
+        stage = base.get('status')
+    entry = {}
+    if stage:
+        entry['stage'] = stage
+    if base.get('last_error'):
+        entry['error'] = base['last_error']
+    if base.get('updated_at'):
+        entry['at'] = base['updated_at']
+    if base.get('state_uuid'):
+        entry['state_uuid'] = base['state_uuid']
+    if entry:
+        history.append(entry)
+    return history
+
+
+def _retire_superseded_records(state_uuid, vm_name):
+    """Remove the records of an entity that the active record replaces.
+
+    Only the records of the same entity (the same `state_uuid`) and of the
+    same VM are retired: the pending record a failed create left behind and
+    the failed record itself. The tombstone in the deleted zone is kept.
+    """
+    retired = []
+    key = 'uuid:' + state_uuid
+    for zone, path, st, _error in _state_records():
+        if zone not in ('pending', 'failed'):
+            continue
+        if _entity_key(st, zone, path) != key:
+            continue
+        if st.get('vm_name') != vm_name:
+            continue
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            continue
+        retired.append(path)
+    return retired
+
+
+# --- the reconciliation of the artifacts of a failed create -------------------
+#
+# A create that fails after the VM directory was created leaves the artifacts
+# of the provisioning on the datastore: the directory, the cloned disk and the
+# VMX. The VM is recorded as failed, and the record says how far the create
+# got. The reconciliation finds those artifacts, decides whether they belong
+# to the failed create, and moves the ones that do into the tombstone area.
+# It never deletes them: the removal stays with `vmctl purge`.
+#
+# A create that was killed leaves the same artifacts and a record in the
+# `creating` phase, in the pending zone: nothing ever found it, and the name
+# of the VM stayed held forever. The reconciliation covers that record too.
+# The two records are treated by the same ownership rule, because they are
+# the two ways a create can end without a VM.
+#
+# The ownership rule is the safety property of the reconciliation. An
+# artifact is only moved when the record proves that this create created it:
+#
+#   * the record carries the ownership evidence the create collected
+#     (`vm_dir_origin`): the VM directory did not exist before the create
+#     started, and the create's `mkdir-vm` succeeded;
+#   * the stage of the record says the create got past the directory and no
+#     further than the registration: a create that registered the VM left a
+#     VM behind, not the debris of a provisioning;
+#   * the host agrees: the VM is not registered, and the directory holds
+#     nothing this create could not have put there.
+#
+# The evidence has to be about the artifact that is moved. The helper moves
+# the whole VM directory, so the ownership that has to be proven is the
+# ownership of the directory - and the ownership of a file inside it is not
+# the ownership of the directory it sits in. A record of an earlier release
+# carries no ownership evidence of its own: its create ran against a helper
+# that adopted an existing directory instead of creating it, so the ownership
+# of the directory cannot be proven for it. The VMX of the directory carries
+# the `state_uuid` of the record and proves that the VMX is this create's
+# own, but a VMX that belongs to this create says nothing about the
+# directory the create adopted, and the directory may hold a disk of another
+# VM. Such a record stays in manual review: the artifact is untouched and
+# the record is kept.
+#
+# Anything that does not line up is reported for manual review and left
+# untouched, and its record is kept: an artifact whose ownership cannot be
+# proven is never moved and never deleted.
+
+# The stages of a create, in the order the create reaches them. The stage of
+# a failed record says how far the create got, and with it what the create
+# could have left on the datastore.
+CREATE_STAGES = (
+    'creating',
+    'dir_created',
+    'disk_cloned',
+    'disk_resized',
+    'vmx_generated',
+    'guestinfo_injected',
+    'registered',
+    'powered_on',
+    'ip_detected',
+    'cloudinit_done',
+    'ssh_ready',
+    'ready',
+)
+
+# The stage at which the create creates the VM directory.
+CREATE_DIR_STAGE = 'dir_created'
+# The stage at which the create uploads the VMX into the VM directory.
+CREATE_VMX_STAGE = 'vmx_generated'
+# The stage at which the create registers the VM on the host.
+CREATE_REGISTERED_STAGE = 'registered'
+
+# The phases the reconciliation looks at. A create that failed leaves a
+# record in the `failed` phase; a create that was killed leaves a record in
+# the `creating` phase, in the pending zone.
+RECONCILE_PHASES = ('failed', 'creating')
+
+
+def _stage_index(stage):
+    """The position of a stage in the order the create reaches them."""
+    if not isinstance(stage, str):
+        return None
+    try:
+        return CREATE_STAGES.index(stage)
+    except ValueError:
+        return None
+
+
+def _stage_at_least(stage, other):
+    """Whether the create reached `other` or a later stage.
+
+    A stage this module does not know reaches nothing: nothing follows
+    from a stage that is not known.
+    """
+    i = _stage_index(stage)
+    j = _stage_index(other)
+    if i is None or j is None:
+        return False
+    return i >= j
+
+
+def _create_stage(record):
+    """The stage a failed create reached, as the record carries it.
+
+    The stage is the `last_stage` of the record, or its `status` for a
+    record written before the field existed. A record that carries no stage
+    of this module returns None: the stage of such a record is unknown.
+    """
+    if not isinstance(record, dict):
+        return None
+    for field in ('last_stage', 'status'):
+        stage = record.get(field)
+        if _stage_index(stage) is not None:
+            return stage
+    return None
+
+
+def _failed_create_ownership(record, stage, probe, marker_matches=None):
+    """Whether the artifacts of a failed create are provably its own.
+
+    Returns `(proven, reason)`. `reason` is None when the ownership is
+    proven, and names the missing evidence otherwise.
+
+    The proof needs three things to line up:
+
+    1. the stage of the record says the create created the VM directory and
+       did not register the VM: a create that registered the VM left a VM
+       behind, not the debris of a provisioning;
+    2. the record carries the ownership evidence the create collected
+       (`vm_dir_origin`): the VM directory did not exist before the create
+       started, and the create's `mkdir-vm` succeeded;
+    3. the host agrees: the VM is not registered, and the directory holds
+       nothing this create could not have put there.
+
+    The evidence has to be about the artifact that is moved. The helper
+    moves the whole VM directory, so the ownership that has to be proven is
+    the ownership of the directory.
+
+    A record of an earlier release carries no ownership evidence at all: its
+    create ran against a helper that adopted an existing directory instead
+    of creating it. The VMX of the VM directory is the evidence that is left
+    for such a record: the create wrote the `state_uuid` of the record into
+    it, and only that create could have done so. `marker_matches` is a
+    callable that says whether the VMX of the directory carries the
+    `state_uuid` of this record; it is only asked for when the record has no
+    ownership evidence of its own.
+
+    The marker proves the ownership of the VMX, not the ownership of the
+    directory the VMX sits in, so it never proves the ownership that the
+    move needs. It is read anyway: it tells the operator that the VMX of
+    the directory is theirs, which is what makes the manual review of such a
+    record short.
+    """
+    registration = _registration_state(probe)
+    origin = record.get('vm_dir_origin')
+
+    if _stage_at_least(stage, CREATE_REGISTERED_STAGE):
+        if registration == 'registered':
+            return False, 'registered_vm_present'
+        return False, 'vm_was_registered'
+
+    # The host must agree that the VM does not exist: an unregistered VM
+    # may be relocated, a registered one must not be touched.
+    if registration == 'registered':
+        return False, 'registered_vm_present'
+    if registration != 'unregistered':
+        return False, 'registration_unknown'
+
+    if origin is None:
+        if marker_matches is None:
+            return False, 'legacy_record_ownership_unproven'
+        if not marker_matches():
+            return False, 'legacy_record_ownership_unproven'
+        if record.get('vmid') is not None:
+            # The record names the VM the create registered: that is a VM,
+            # not the debris of a provisioning. The stage of a record of an
+            # earlier release does not say that, the vmid does.
+            return False, 'vm_was_registered'
+        # The VMX of the directory is this create's own - the marker proves
+        # that - but the directory itself is not: the create of an earlier
+        # release adopted a directory that was already there, and that
+        # directory may hold a disk of another VM. The helper moves the
+        # whole directory, so the ownership of the directory is what has to
+        # be proven, and it is not. The VMX is left alone with it.
+        return False, 'legacy_record_directory_ownership_unproven'
+    if origin == 'preexisting':
+        return False, 'directory_preexisting_ownership_unproven'
+    if origin == 'unknown':
+        return False, 'ownership_evidence_missing'
+    if origin != 'created':
+        return False, 'ownership_unproven'
+
+    if not _stage_at_least(stage, CREATE_VMX_STAGE):
+        # The VMX is uploaded in the `vmx_generated` stage. A VMX that is
+        # there before it was put there by somebody else, so the directory
+        # does not hold exclusively the artifacts of this create.
+        if probe.get('vmx') == '1':
+            return False, 'artifact_shape_unexpected'
+    return True, None
+
+
+# --- the marker of the records of the earlier releases -------------------------
+#
+# The VMX that vmctl writes into the VM directory carries the `state_uuid` of
+# the create that wrote it. Reading that marker back proves that the VMX of
+# the directory belongs to a given record - which is the evidence a record of
+# an earlier release does not carry itself.
+#
+# The marker is evidence about the VMX, not about the directory the VMX sits
+# in: the helper moves the whole directory, so the marker never proves the
+# ownership the move needs. It is read to tell the operator that the VMX of
+# the directory is theirs, so that the manual review of such a record is
+# short.
+#
+# The VMX is untrusted input: it is downloaded, read as text and matched
+# against a fixed pattern. Nothing in it is ever interpreted, and the value
+# it carries is only ever compared with the `state_uuid` of a record - it is
+# never used to build a path, a command or an argument.
+
+VMX_MARKER_KEY = 'guestinfo.vmctl.state_uuid'
+
+# The largest VMX that is read. A VMX is a small text file; a larger one is
+# not one.
+VMX_MARKER_MAX_BYTES = 1024 * 1024
+
+
+def _read_vmx_state_uuid(env, datastore, vm_name):
+    """The `state_uuid` the VMX of the VM directory carries.
+
+    The VMX is downloaded from the datastore through the same govc path the
+    create uses for the template VMX. None is returned when the VMX cannot
+    be read, does not carry the marker, or carries one that belongs to
+    somebody else.
+    """
+    rel_path = f'{vm_name}/{vm_name}.vmx'
+    local = None
+    try:
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.vmx', delete=False) as tf:
+            local = tf.name
+        cp = run_govc(
+            env,
+            ['datastore.download', '-ds', datastore, rel_path, local],
+            check=False,
+        )
+        if cp.returncode != 0:
+            return None
+        path = pathlib.Path(local)
+        try:
+            if path.stat().st_size > VMX_MARKER_MAX_BYTES:
+                return None
+            text = path.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return None
+    except Exception:
+        # The marker is an extra piece of evidence: a download that cannot be
+        # done leaves the ownership unproven, it never fails the
+        # reconciliation.
+        return None
+    finally:
+        if local:
+            try:
+                os.unlink(local)
+            except OSError:
+                pass
+    match = re.search(
+        r'^\s*' + re.escape(VMX_MARKER_KEY) + r'\s*=\s*(?:"([^"]*)"|([^\s"]*))\s*$',
+        text,
+        flags=re.MULTILINE,
+    )
+    if not match:
+        return None
+    value = match.group(1) if match.group(1) is not None else match.group(2)
+    return value.strip() or None
+
+
+def _vmx_marker_matches(record, marker_uuid):
+    """Whether the marker of the VMX proves that the record owns the VMX.
+
+    The marker has to be the `state_uuid` of the record itself. A record
+    without a `state_uuid` cannot be matched by anything.
+    """
+    if not marker_uuid:
+        return False
+    state_uuid = record.get('state_uuid')
+    if not isinstance(state_uuid, str) or not state_uuid.strip():
+        return False
+    return marker_uuid.strip() == state_uuid.strip()
+
+
+def _retire_failed_record(entity, vm_name, record, apply):
+    """Retire a failed record that has nothing left to reconcile.
+
+    The record is the only record of a VM that failed to be created, and
+    there is nothing on the datastore that belongs to it any more, so the
+    record is retired and the name of the VM is released.
+    """
+    actions = [{
+        'action': 'retire_failed_record',
+        'reason': 'nothing_to_reconcile',
+        'vm_name': vm_name,
+        'state_uuid': record.get('state_uuid'),
+        'phase': entity['phase'],
+        'stage': _create_stage(record),
+        'vm_dir_origin': record.get('vm_dir_origin'),
+        'state_path': str(entity['path']),
+    }]
+    if not apply:
+        return actions
+    try:
+        _remove_state_record(entity['path'])
+    except (OSError, RuntimeError) as exc:
+        actions[0]['action'] = 'manual_review'
+        actions[0]['reason'] = 'failed_record_not_retired'
+        actions[0]['error'] = str(exc)
+        return actions
+    try:
+        # The stale half of the same create that an earlier release left in
+        # the pending zone goes with it: the entity has one record, or none.
+        _retire_superseded_records(record.get('state_uuid'), vm_name)
+    except (OSError, RuntimeError) as exc:
+        actions[0]['action'] = 'manual_review'
+        actions[0]['reason'] = 'superseded_record_not_retired'
+        actions[0]['error'] = str(exc)
+        return actions
+    actions[0]['result'] = 'retired'
+    return actions
+
+
+def _relocate_failed_create(env, cfg, entity, vm_name, record, apply):
+    """Move the artifacts of a failed create into the tombstone area.
+
+    The intent - the tombstone name and the tombstone path - is persisted
+    in the failed record before the move, so that a retry after a dropped
+    connection moves the directory to the tombstone of the first attempt
+    instead of orphaning it. The tombstone record is written before the
+    failed record is retired: the failed record is never retired before the
+    tombstone exists.
+
+    Nothing is deleted here: the artifacts are moved to the tombstone area,
+    and their removal stays with `vmctl purge`.
+    """
+    target_ds = record.get('target_datastore') or record.get('datastore')
+    actions = []
+    item = {
+        'action': 'reconcile_failed_create',
+        'reason': 'owned_artifacts_relocated',
+        'vm_name': vm_name,
+        'state_uuid': record.get('state_uuid'),
+        'phase': entity['phase'],
+        'stage': _create_stage(record),
+        'vm_dir_origin': record.get('vm_dir_origin'),
+        'state_path': str(entity['path']),
+    }
+
+    def failed(reason, error):
+        item['action'] = 'manual_review'
+        item['reason'] = reason
+        item['error'] = error
+        actions.append(item)
+        return actions
+
+    if not apply:
+        # The tombstone name is decided when the move happens: a dry run
+        # does not commit to one.
+        actions.append(item)
+        return actions
+
+    deleted_name = record.get('reconcile_deleted_name')
+    deleted_path = record.get('reconcile_deleted_path')
+    try:
+        if deleted_name:
+            # The intent of an earlier attempt is resumed: both halves of it
+            # have to be there, and both have to be text. A record that was
+            # corrupted by hand carries anything.
+            if not isinstance(deleted_name, str) or not isinstance(deleted_path, str):
+                raise ValueError('the reconcile intent of the record is incomplete')
+        else:
+            ts = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')
+            ds_cfg = validate_datastore(cfg, target_ds)
+            deleted_name = f'{vm_name}-{ts}'
+            deleted_path = f"{ds_cfg['path']}/{ds_cfg.get('deleted_dir', '_deleted')}/{deleted_name}"
+        validate_deleted_name(deleted_name)
+        validate_safe_deleted_path(cfg, target_ds, deleted_path, deleted_name)
+    except (ValueError, RuntimeError) as exc:
+        return failed('invalid_reconcile_intent', str(exc))
+    item['deleted_name'] = deleted_name
+    item['deleted_path'] = deleted_path
+
+    # The intent is persisted before the move.
+    intent = dict(record)
+    intent['reconcile_deleted_name'] = deleted_name
+    intent['reconcile_deleted_path'] = deleted_path
+    intent.setdefault('reconcile_started_at', nowz())
+    intent['updated_at'] = nowz()
+    try:
+        json_write_atomic(entity['path'], intent)
+    except Exception as exc:
+        return failed('reconcile_intent_write_failed', str(exc))
+
+    try:
+        # The helper reports the outcome of the move as a status; the
+        # boundary to the helper rejects an answer it does not understand.
+        run_esxi_helper(env, ['soft-delete', target_ds, vm_name, deleted_name])
+    except Exception as exc:
+        return failed('soft_delete_failed', str(exc))
+
+    # The tombstone is written before the failed record is retired.
+    tomb = dict(intent)
+    tomb['status'] = 'deleted'
+    tomb['phase'] = 'deleted'
+    tomb['deleted_name'] = deleted_name
+    tomb['deleted_path'] = deleted_path
+    tomb['updated_at'] = nowz()
+    try:
+        json_write_atomic(_state_path('deleted', deleted_name), tomb)
+    except Exception as exc:
+        return failed('tombstone_write_failed', str(exc))
+
+    try:
+        _remove_state_record(entity['path'])
+    except (OSError, RuntimeError) as exc:
+        return failed('failed_record_not_retired', str(exc))
+    try:
+        # The stale half of the same create that an earlier release left in
+        # the pending zone goes with it: the entity keeps one record, the
+        # tombstone.
+        _retire_superseded_records(record.get('state_uuid'), vm_name)
+    except (OSError, RuntimeError) as exc:
+        return failed('superseded_record_not_retired', str(exc))
+
+    item['result'] = 'relocated'
+    item['tombstone_path'] = str(_state_path('deleted', deleted_name))
+    actions.append(item)
+    audit_log('reconcile', vm_name, record.get('state_uuid'), 'relocated', 'ok')
+    return actions
+
+
+def _reconcile_create_artifacts(env, cfg, entity, vm_name, apply):
+    """Reconcile the datastore artifacts of one create that did not finish.
+
+    The create either failed or was killed. Both leave the same artifacts
+    behind and are treated by the same ownership rule.
+
+    Returns the actions taken for that create. The record is only retired
+    when its artifacts were relocated into the tombstone area, or when there
+    is nothing left on the datastore that belongs to it.
+    """
+    record = entity['record'] or {}
+    stage = _create_stage(record)
+    actions = []
+
+    def review(reason, **extra):
+        item = {
+            'action': 'manual_review',
+            'reason': reason,
+            'vm_name': vm_name,
+            'state_uuid': record.get('state_uuid'),
+            'phase': entity['phase'],
+            'stage': stage,
+            'vm_dir_origin': record.get('vm_dir_origin'),
+            'state_path': str(entity['path']),
+        }
+        item.update(extra)
+        actions.append(item)
+        return actions
+
+    target_ds = record.get('target_datastore') or record.get('datastore')
+    vm_dir = record.get('vm_dir')
+    if not target_ds or not vm_dir:
+        return review('failed_record_incomplete')
+    try:
+        validate_datastore(cfg, target_ds)
+    except (ValueError, RuntimeError) as exc:
+        return review('unknown_datastore', error=str(exc))
+    try:
+        validate_safe_vm_path(cfg, target_ds, vm_dir, vm_name)
+    except (ValueError, RuntimeError) as exc:
+        return review('unsafe_vm_path', error=str(exc))
+
+    # The artifact shape and the registration state come from the host: the
+    # record says how far the create got, the host says what is there now.
+    # A probe that cannot be run leaves the record alone: the artifacts
+    # cannot be attributed without it.
+    try:
+        probe = _probe_vm(env, target_ds, vm_name)
+    except Exception:
+        probe = None
+    if probe is None or 'dir' not in probe:
+        return review('probe_failed')
+
+    # A create that never got as far as creating the VM directory left
+    # nothing of its own behind. A directory that is there anyway was not
+    # created by this create, so it is not this create's to move.
+    if stage is not None and not _stage_at_least(stage, CREATE_DIR_STAGE):
+        if probe.get('dir') == '0':
+            return _retire_failed_record(entity, vm_name, record, apply)
+        reason = ('directory_preexisting_ownership_unproven'
+                  if record.get('vm_dir_origin') == 'preexisting'
+                  else 'dir_present_without_creation')
+        return review(reason, vm_dir_present=probe.get('dir'))
+
+    def marker_matches():
+        """Whether the VMX of the VM directory carries the uuid of this record.
+
+        The VMX is only read for a record that carries no ownership evidence
+        of its own, and only when the host says that there is a VMX to read.
+        The marker is evidence about the VMX: it tells the operator that the
+        VMX of the directory is theirs, and it never proves the ownership of
+        the directory that the move needs.
+        """
+        if probe.get('vmx') != '1':
+            return False
+        return _vmx_marker_matches(
+            record, _read_vmx_state_uuid(env, target_ds, vm_name)
+        )
+
+    proven, reason = _failed_create_ownership(record, stage, probe, marker_matches)
+    if not proven:
+        return review(reason, vm_dir_present=probe.get('dir'), registered=probe.get('registered'))
+
+    if probe.get('dir') == '0':
+        # The directory is gone, so there is nothing left to relocate. A
+        # record that carries the intent of an earlier attempt is finished
+        # instead: its move already happened, and the tombstone it needs is
+        # still missing.
+        if record.get('reconcile_deleted_name'):
+            return _relocate_failed_create(env, cfg, entity, vm_name, record, apply)
+        return _retire_failed_record(entity, vm_name, record, apply)
+
+    return _relocate_failed_create(env, cfg, entity, vm_name, record, apply)
+
+
+def reconcile_failed_creates(env=None, cfg=None, apply=False, vm=None):
+    """Reconcile the datastore artifacts of the creates that did not finish.
+
+    A create that fails after the VM directory was created leaves the
+    directory, the cloned disk and the VMX on the datastore. The failed
+    record says how far the create got and carries the ownership evidence
+    the create collected. A create that was killed leaves the same artifacts
+    and a record in the `creating` phase. This function finds the artifacts
+    of every such create, decides whether they belong to it, and moves the
+    ones that do into the tombstone area.
+
+    The action on an artifact whose ownership is proven is a move, never a
+    deletion: the artifacts are relocated with the ESXi helper's
+    `soft-delete`, the tombstone record is written, and only then is the
+    record of the create retired. The removal of a tombstone stays with
+    `vmctl purge`.
+
+    An artifact whose ownership cannot be proven is reported as
+    `manual_review` and left untouched, and the record of the create is
+    kept: the data of a VM vmctl cannot prove it owns is never moved and
+    never removed.
+
+    A create that is still running is told apart from one that was
+    abandoned by the per-VM lock: the create holds that lock for its whole
+    run, so the reconciliation waits for it. A record that is still in the
+    `creating` phase when the lock was taken belongs to a create that is
+    over, and the state is read again under the lock, so a create that
+    converged in the meantime is left alone.
+
+    With `apply=False` nothing is touched: the function only reports what
+    it would do. `vm` limits the reconciliation to one VM name.
+
+    Returns the list of the actions, one per create that was considered.
+    Every action carries an `action` and a `reason`:
+    `reconcile_failed_create` (the artifacts were relocated into the
+    tombstone area), `retire_failed_record` (there was nothing left to
+    clean up) and `manual_review` (an operator has to look at it). Every
+    action carries the `phase` of the record it is about.
+    """
+    cfg = load_config() if cfg is None else cfg
+    env = load_env() if env is None else env
+    actions = []
+    for entity in _canonical_entities():
+        if entity['phase'] not in RECONCILE_PHASES:
+            continue
+        record = entity['record'] or {}
+        vm_name = record.get('vm_name') or entity['path'].stem
+        if vm and vm_name != vm:
+            continue
+        try:
+            _validate_safe_leaf_name(vm_name, 'vm name')
+        except ValueError as exc:
+            # The name is not a safe path leaf: neither the lock nor the
+            # datastore path is built from it.
+            actions.append({
+                'action': 'manual_review',
+                'reason': 'unsafe_vm_name',
+                'vm_name': vm_name,
+                'state_uuid': record.get('state_uuid'),
+                'phase': entity['phase'],
+                'stage': _create_stage(record),
+                'state_path': str(entity['path']),
+                'error': str(exc),
+            })
+            continue
+        # The reconciliation takes the same per-VM lock as the create and
+        # the delete, so it cannot race them. A create that is still running
+        # holds that lock, so the reconciliation waits for it and then sees
+        # what it left behind.
+        with acquire_flock(LOCKS / 'vm' / f'{vm_name}.lock'):
+            # The state is read again under the lock: the record the
+            # reconciliation acts on is the one that is there while the VM
+            # is held, not the one it saw before it waited for the lock.
+            current = _entity_by_key(entity['key'])
+            if current is None or current['phase'] not in RECONCILE_PHASES:
+                # The create converged while the reconciliation waited for
+                # the lock: there is nothing left to reconcile.
+                continue
+            actions.extend(_reconcile_create_artifacts(env, cfg, current, vm_name, apply))
+    return actions
+
+
+def cmd_reconcile(args):
+    """Reconcile the datastore artifacts of the creates that did not finish.
+
+    Without `--apply` the command reports what it would do and touches
+    nothing. With `--apply` it moves the artifacts it can prove belong to a
+    failed create into the tombstone area; it never deletes anything on the
+    datastore, that stays with `vmctl purge`. `--vm` limits the
+    reconciliation to one VM name.
+
+    The report has the shape of the recovery's: the actions that were
+    taken, one per create that was considered. The command exits 0 when it
+    completed, also when it reported a create for manual review.
+    """
+    actions = reconcile_failed_creates(apply=bool(args.apply), vm=args.vm)
+    print(json.dumps({'dry_run': not args.apply, 'actions': actions}, ensure_ascii=False, indent=2))
+
+
+# --- the output format of the check commands ---------------------------------
+#
+# `preflight` and `doctor` report the same checks in two formats: a compact
+# report for a terminal and the machine-readable JSON for a pipe.
+#
+# The JSON is the contract of the commands. Its schema, its values and the
+# exit statuses are what the scripts and the operator skill consume, so the
+# report was added next to it and not in place of it.
+#
+# The format is selected like this:
+#
+#   * `--format text` and `--format json` force the format, whatever the
+#     output stream is.
+#   * Without the flag a terminal gets the report and a pipe gets the JSON,
+#     so a consumer that reads the JSON keeps working unchanged when the
+#     command is piped or captured.
+#
+# The colour of the report is only used on a terminal, and it is switched off
+# by the conventional NO_COLOR environment variable and by `--no-color`.
+
+# The checks that report a finding without deciding the overall result. They
+# are the advisory checks of the report: a finding in one of them is shown as
+# an advisory and never turns the run into a failure.
+ADVISORY_CHECKS = frozenset({
+    'cloudinit_vmware_datasource_hint',
+    'direct_mode_break_glass_warning',
+    'direct_mode_config_warning',
+})
+
+# The classes a check can belong to, in the order the groups are printed:
+# what needs attention first.
+CHECK_CLASSES = ('failed', 'advisory', 'skipped', 'passed')
+
+# The marker of a class. The marker names the class even without colour, so
+# the classes stay apart in a report that has no colour in it.
+CHECK_MARKERS = {
+    'failed': 'x',
+    'advisory': '!',
+    'skipped': '-',
+    'passed': '+',
+}
+
+# The colour of every class of a check.
+CHECK_COLORS = {
+    'failed': '31',
+    'advisory': '33',
+    'skipped': '36',
+    'passed': '32',
+}
+
+# The width the details of a check are wrapped at, when the terminal does not
+# say how wide it is.
+REPORT_DEFAULT_WIDTH = 96
+
+
+class _Palette:
+    """The ANSI colours of the human-readable report.
+
+    The colours are only used when the output is a terminal, so a report that
+    ends up in a file or in a pipe stays free of escape sequences.
+    """
+
+    def __init__(self, enabled: bool):
+        self.enabled = bool(enabled)
+
+    def paint(self, code: str, text: str) -> str:
+        if not self.enabled:
+            return text
+        return f'\033[{code}m{text}\033[0m'
+
+    def red(self, text): return self.paint('31', text)
+    def green(self, text): return self.paint('32', text)
+    def dim(self, text): return self.paint('2', text)
+
+
+def _stream_is_tty(stream) -> bool:
+    """Whether the stream is a terminal."""
+    try:
+        return bool(stream.isatty())
+    except Exception:
+        return False
+
+
+def _color_enabled(stream, no_color: bool = False) -> bool:
+    """Whether the report may be coloured.
+
+    The colour is only used on a terminal. NO_COLOR (the conventional
+    environment variable) and the `--no-color` flag switch it off.
+    """
+    if no_color:
+        return False
+    if os.environ.get('NO_COLOR'):
+        return False
+    return _stream_is_tty(stream)
+
+
+def _select_output_format(args, stream) -> str:
+    """The format of the check report: `text` or `json`.
+
+    `--format` forces the format. Without it a terminal gets the
+    human-readable report and a pipe gets the machine-readable JSON.
+    """
+    explicit = getattr(args, 'output_format', None)
+    if explicit in ('text', 'json'):
+        return explicit
+    return 'text' if _stream_is_tty(stream) else 'json'
+
+
+def _check_class(name, ok) -> str:
+    """The class of a check in the report.
+
+    The class decides how a check is shown, not whether the run succeeded:
+    the overall result is the `ok` of the payload, which is the result the
+    JSON mode reports and the exit status is derived from.
+    """
+    name = str(name or '')
+    if name.endswith('_skipped'):
+        return 'skipped'
+    if name in ADVISORY_CHECKS:
+        return 'advisory'
+    return 'passed' if ok else 'failed'
+
+
+def _check_payload(ok, checks) -> dict:
+    """The machine-readable report: the schema the commands always had."""
+    return {'ok': ok, 'checks': [{'name': a, 'ok': b, 'details': c} for a, b, c in checks]}
+
+
+def _report_width() -> int:
+    """The width the details of a check are wrapped at."""
+    try:
+        columns = int(shutil.get_terminal_size((REPORT_DEFAULT_WIDTH, 24)).columns)
+    except Exception:
+        columns = REPORT_DEFAULT_WIDTH
+    return max(60, min(columns, 120))
+
+
+def _render_check_report(command, payload, palette) -> str:
+    """The human-readable report of the checks.
+
+    The report opens with the overall result, groups the checks by their
+    class and keeps the details of every check under its name, so a long
+    detail does not drown the summary.
+    """
+    groups = {name: [] for name in CHECK_CLASSES}
+    for check in (payload.get('checks') or []):
+        groups[_check_class(check.get('name'), bool(check.get('ok')))].append(check)
+
+    ok = bool(payload.get('ok'))
+    status = palette.green('OK') if ok else palette.red('FAIL')
+    counts = ', '.join(f'{len(groups[name])} {name}' for name in CHECK_CLASSES)
+
+    lines = [f'vmctl {command}: {status}', '  ' + palette.dim(counts)]
+    width = _report_width()
+    for name in CHECK_CLASSES:
+        members = groups[name]
+        if not members:
+            continue
+        header = f'{name.upper()} ({len(members)})'
+        lines.append('')
+        lines.append(palette.paint(CHECK_COLORS[name], header))
+        for check in members:
+            lines.append(f'  {CHECK_MARKERS[name]}  {check.get("name", "")}')
+            details = ' '.join(str(check.get('details') or '').split())
+            if not details:
+                continue
+            for line in textwrap.wrap(details, width=max(20, width - 5)) or ['']:
+                lines.append('     ' + line)
+    return '\n'.join(lines)
+
+
+def _emit_check_report(command, args, payload):
+    """Print the report of the checks in the selected format.
+
+    The JSON is printed exactly as it was printed before the report existed:
+    the schema, the values and the exit status are the contract of the
+    command.
+    """
+    stream = sys.stdout
+    if _select_output_format(args, stream) == 'json':
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    palette = _Palette(_color_enabled(stream, bool(getattr(args, 'no_color', False))))
+    print(_render_check_report(command, payload, palette))
+
+
+def _add_output_format_flags(parser):
+    """The flags that select the format of the report of a check command."""
+    parser.add_argument(
+        '--format',
+        dest='output_format',
+        choices=('text', 'json'),
+        default=None,
+        help=(
+            'the format of the report: "text" is the human-readable report, '
+            '"json" is the machine-readable one. Without the flag a terminal '
+            'gets the report and a pipe gets the JSON.'
+        ),
+    )
+    parser.add_argument(
+        '--no-color',
+        action='store_true',
+        help='never colour the report, not even on a terminal',
+    )
 
 
 def preflight(args):
@@ -1232,8 +4093,12 @@ def preflight(args):
         ok_path = isinstance(p, str) and p.startswith(exp_prefix)
         checks.append((f'{t_name}:template_path_cfg', ok_path, p or 'missing'))
         for key in ('vmx', 'disk'):
-            ok_k = bool(t.get(key))
-            checks.append((f'{t_name}:{key}', ok_k, t.get(key) or 'missing'))
+            value = t.get(key)
+            # The name of a file of the template becomes a path component of
+            # the datastore, so it has to be a plain file name inside the
+            # template directory - the rule the disk of the template gets.
+            ok_k = bool(value) and is_safe_template_file_name(value)
+            checks.append((f'{t_name}:{key}', ok_k, value or 'missing'))
 
     # Runtime/advisory checks
     if not govc_ok:
@@ -1249,19 +4114,19 @@ def preflight(args):
             ok_src = src_ds in cfg.get('datastores', {})
             ok_path = isinstance(p, str) and p.startswith(exp_prefix)
 
-            if ok_src and ok_path and t.get('vmx'):
+            if ok_src and ok_path and is_safe_template_file_name(t.get('vmx')):
                 rel_dir = os.path.relpath(p, f"/vmfs/volumes/{src_ds}").replace('\\\\', '/')
                 vmx_rel = f"{rel_dir}/{t['vmx']}"
                 cp = run_govc(env, ['datastore.ls', '-ds', src_ds, vmx_rel], check=False)
                 checks.append((f'{t_name}:template_vmx_exists', cp.returncode == 0, vmx_rel))
-            if ok_src and ok_path and t.get('disk'):
+            if ok_src and ok_path and is_safe_template_file_name(t.get('disk')):
                 rel_dir = os.path.relpath(p, f"/vmfs/volumes/{src_ds}").replace('\\\\', '/')
                 disk_rel = f"{rel_dir}/{t['disk']}"
                 cp = run_govc(env, ['datastore.ls', '-ds', src_ds, disk_rel], check=False)
                 checks.append((f'{t_name}:template_disk_exists', cp.returncode == 0, disk_rel))
 
     ok = all(x[1] for x in checks if not x[0].endswith('_skipped'))
-    print(json.dumps({'ok': ok, 'checks': [{'name': a, 'ok': b, 'details': c} for a, b, c in checks]}, ensure_ascii=False, indent=2))
+    _emit_check_report('preflight', args, _check_payload(ok, checks))
     if not ok:
         raise SystemExit(2)
 
@@ -1394,11 +4259,31 @@ def cmd_doctor(args):
     checks.append(('cloudinit_vmware_datasource_hint', warn_ok, warn_details))
 
     ok_all = all(x[1] for x in checks)
-    print(json.dumps({'ok': ok_all, 'checks': [{'name': a, 'ok': b, 'details': c} for a, b, c in checks]}, ensure_ascii=False, indent=2))
+    _emit_check_report('doctor', args, _check_payload(ok_all, checks))
     if not ok_all:
         raise SystemExit(2)
 
 def main():
+    """The entry point of the CLI.
+
+    An expected condition - a refused request, a bad input, a missing file -
+    is reported as one concise line on stderr and a non-zero exit status, the
+    way the tool reports it everywhere else. An unexpected error is left
+    alone on purpose: a defect in the tool has to stay diagnosable from its
+    traceback, so only the errors the module raises deliberately (a
+    ValueError, a RuntimeError and the SshKeyError that derives from both)
+    are turned into a plain message.
+    """
+    try:
+        _run()
+    except (ValueError, RuntimeError) as e:
+        # The reason is kept as it is written, on one line: a reason that
+        # spans several lines is still one reason.
+        print('vmctl: ' + ' '.join(str(e).splitlines()).strip(), file=sys.stderr)
+        raise SystemExit(1)
+
+
+def _run():
     p = argparse.ArgumentParser(prog='vmctl')
     p.add_argument('--version', action='store_true')
     p.add_argument('--allow-direct-esxi', action='store_true', help='emergency fallback: allow direct ESXi shell commands')
@@ -1408,13 +4293,52 @@ def main():
     c.add_argument('--name', required=True)
     c.add_argument('--hostname')
     c.add_argument('--template', required=True)
-    c.add_argument('--cpu', required=True, type=int)
-    c.add_argument('--ram-mb', required=True, type=int)
-    c.add_argument('--disk-gb', required=True, type=int)
+    c.add_argument(
+        '--cpu', type=int,
+        help=(
+            'The number of virtual CPUs of the new VM. Without the flag the cpu '
+            'of the selected template is used (templates.<template>.defaults.cpu).'
+        ),
+    )
+    c.add_argument(
+        '--ram-mb', type=int,
+        help=(
+            'The memory of the new VM in MiB. Without the flag the memory of the '
+            'selected template is used (templates.<template>.defaults.ram_mb).'
+        ),
+    )
+    c.add_argument(
+        '--disk-gb', type=int,
+        help=(
+            'The size of the disk of the new VM in GiB. Without the flag the size '
+            'of the selected template is used (templates.<template>.defaults.disk_gb, '
+            'or the capacity the template declares).'
+        ),
+    )
     c.add_argument('--network')
     c.add_argument('--datastore')
-    c.add_argument('--user', required=True)
-    c.add_argument('--ssh-key-file', required=True)
+    c.add_argument(
+        '--user',
+        help=(
+            'The guest user of the new VM. Without the flag the configured default '
+            'is used (defaults.user).'
+        ),
+    )
+    c.add_argument(
+        '--ssh-key-file',
+        help=(
+            'Path to the guest-login OpenSSH PUBLIC key file (the key installed in the '
+            "new VM's authorized_keys for --user). It must contain exactly one public "
+            'key; private key files are rejected. The matching private key is the same '
+            'path without a trailing ".pub" (e.g. ~/.ssh/id_ed25519.pub -> '
+            '~/.ssh/id_ed25519); it must exist, be readable, have 0600 permissions and '
+            'derive the same public key. This guest-login keypair is separate from the '
+            'vmctl -> ESXi helper keypair of the installation, whose private half is '
+            'the file ESXI_SSH_KEY names in the runtime environment. '
+            'Without the flag the configured default is used (defaults.ssh_key_file); '
+            'the default is validated exactly like a key given on the command line.'
+        ),
+    )
     c.add_argument('--ip', default='dhcp')
     c.add_argument('--gateway')
     c.add_argument('--dns')
@@ -1428,9 +4352,20 @@ def main():
     d = sub.add_parser('delete'); d.add_argument('name'); d.add_argument('--force', action='store_true')
     g = sub.add_parser('purge'); g.add_argument('name')
     r = sub.add_parser('recover'); r.add_argument('--dry-run', action='store_true'); r.add_argument('--apply', action='store_true'); r.add_argument('--vm')
-    sub.add_parser('preflight')
+    rc = sub.add_parser(
+        'reconcile',
+        help='reconcile the datastore artifacts of the creates that did not finish',
+    )
+    rc.add_argument(
+        '--apply', action='store_true',
+        help='relocate the artifacts into the tombstone area; without it the command only reports',
+    )
+    rc.add_argument('--vm', help='limit the reconciliation to one VM name')
+    pf = sub.add_parser('preflight')
+    _add_output_format_flags(pf)
     sub.add_parser('mode')
-    sub.add_parser('doctor')
+    doc = sub.add_parser('doctor')
+    _add_output_format_flags(doc)
     sub.add_parser('sync-check')
 
     args = p.parse_args()
@@ -1454,6 +4389,8 @@ def main():
         purge_vm(args)
     elif args.cmd == 'recover':
         recover_vm(args)
+    elif args.cmd == 'reconcile':
+        cmd_reconcile(args)
     elif args.cmd == 'preflight':
         preflight(args)
     elif args.cmd == 'mode':

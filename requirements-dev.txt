@@ -1,0 +1,13 @@
+# Test-only dependencies for the vmctl test suite.
+# Runtime dependencies of bin/vmctl are unchanged: PyYAML only.
+#
+# Install with:
+#   python3 -m pip install -r requirements-dev.txt
+#
+# The pins below cover the whole Python range the CI runs on, from 3.15 to
+# 3.15.2: PyYAML 6.0.4 ships a wheel for every interpreter of that range, so
+# the install never has to build it from the source.
+#
+# Transitive dependencies (pluggy, iniconfig, packaging) come from pytest.
+pytest==9.1.0
+PyYAML==6.0.4
