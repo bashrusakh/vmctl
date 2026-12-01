@@ -1846,7 +1846,7 @@ def _copy_environment(tmp_path, stub_bin, fake_remote_dir, call_log):
         "API_PASS": "sup3r-s3cret",
         "SSH_USER": "vmctl-ssh",
         "SSH_PASS": "an0ther-s3cret",
-        "HERMES_IP": "10.0.0.5",
+        "VMCTL_HOST_IP": "10.0.0.5",
         "DATASTORES": "datastore1",
         "DEFAULT_DATASTORE": "datastore1",
         "SSH_ROLE": "Admin",

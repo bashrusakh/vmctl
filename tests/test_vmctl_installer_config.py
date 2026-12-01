@@ -57,7 +57,7 @@ def install_env(**overrides):
         "MAX_DISK_GB": "300",
         "MAX_VMS_TOTAL": "20",
         "MAX_VMS_PER_REQUEST": "1",
-        "PROTECTED_VMS": "hermes,router",
+        "PROTECTED_VMS": "router",
         "VMCTL_TEMPLATES_JSON": json.dumps(TEMPLATES),
     }
     env.update(overrides)

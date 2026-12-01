@@ -57,9 +57,13 @@ validate_env_common() {
   require_var DEFAULT_NETWORK
   require_var ALLOWED_NETWORKS
   require_var VMCTL_TEMPLATES_JSON
-  require_var HERMES_USER
+  require_var AGENT_USER
 
-  default_var APP_DIR "/opt/hermes-vmctl"
+  default_var APP_DIR "/opt/vmctl"
+  if [ "$APP_DIR" != "/opt/vmctl" ]; then
+    echo "ERROR: APP_DIR must be /opt/vmctl; the CLI runtime path is fixed" >&2
+    exit 1
+  fi
   default_var VMCTL_USER "vmctl-runner"
   default_var VMCTL_GROUP "vmctl"
 
@@ -74,7 +78,7 @@ validate_env_common() {
   default_var MAX_VMS_TOTAL "20"
   default_var MAX_VMS_PER_REQUEST "1"
 
-  default_var PROTECTED_VMS "hermes,router,dns,backup,vcenter,openclaw,moltis"
+  default_var PROTECTED_VMS ""
   default_var GOVC_INSECURE "1"
   default_var VM_DISK_FORMAT "thin"
   default_var DRY_RUN "0"
@@ -153,10 +157,9 @@ PY
 #
 # It is written into the `from=` restriction of the authorized_keys of the
 # ESXi helper account, so that the helper accepts the calls of this host
-# only. The name of the variable is the one of the full-stack installation;
-# the value is the address of whichever host vmctl runs on.
-detect_hermes_ip() {
-  if [ -n "${HERMES_IP:-}" ]; then
+# only. VMCTL_HOST_IP is the source address of whichever host runs vmctl.
+detect_vmctl_host_ip() {
+  if [ -n "${VMCTL_HOST_IP:-}" ]; then
     return 0
   fi
 
@@ -176,13 +179,13 @@ detect_hermes_ip() {
     fi
 
     if [ -n "$detected" ]; then
-      HERMES_IP="$detected"
-      export HERMES_IP
+      VMCTL_HOST_IP="$detected"
+      export VMCTL_HOST_IP
     fi
   fi
 
-  if [ -z "${HERMES_IP:-}" ]; then
-    echo "ERROR: could not auto-detect HERMES_IP. Set it manually in install.env" >&2
+  if [ -z "${VMCTL_HOST_IP:-}" ]; then
+    echo "ERROR: could not auto-detect VMCTL_HOST_IP. Set it manually in install.env" >&2
     exit 1
   fi
 }

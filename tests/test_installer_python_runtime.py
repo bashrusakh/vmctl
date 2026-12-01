@@ -656,12 +656,12 @@ def test_the_interpreter_is_asked_from_the_runtime_user(tmp_path, stub, installe
 # ---------------------------------------------------------------------------
 
 
-def test_the_readme_declares_the_supported_version():
-    """The declared minimum is the version the project targets."""
+def test_the_readme_declares_the_runtime_minimum_without_a_version_badge():
+    """The README states the minimum as a requirement, not a feature badge."""
     text = README.read_text(encoding="utf-8")
-    assert "Python 3.15+" in text
+    assert "Python 3.15 or newer" in text
+    assert "Python-3.15%2B" not in text
     assert "Python 3.8+" not in text
-    assert "Python-3.15%2B" in text
 
 
 def test_the_ci_matrix_covers_the_supported_range():

@@ -34,14 +34,14 @@ if [ -n "$DRY_RUN_ARG" ]; then
   DRY_RUN="1"
 fi
 validate_env_common
-detect_hermes_ip
+detect_vmctl_host_ip
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "[install-full-stack] $*"; }
 
 [ "$(id -u)" = "0" ] || die "Run as root on the vmctl host"
 
-LOG_FILE="/var/log/hermes-vmctl-install.log"
+LOG_FILE="/var/log/vmctl-install.log"
 if touch "$LOG_FILE" 2>/dev/null; then
   chmod 600 "$LOG_FILE" || true
   if [ -n "${BASH_VERSION:-}" ]; then
@@ -622,7 +622,7 @@ create_local_users() {
     run useradd --system --create-home --home-dir "$APP_DIR" --shell /sbin/nologin --gid "$VMCTL_GROUP" "$VMCTL_USER"
   fi
 
-  id "$HERMES_USER" >/dev/null 2>&1 || die "The agent user does not exist: $HERMES_USER"
+  id "$AGENT_USER" >/dev/null 2>&1 || die "The agent user does not exist: $AGENT_USER"
 
   run mkdir -p "$APP_DIR"/{bin,config,state/{pending,active,deleted,failed},locks/vm,templates,logs,secrets,tmp}
   run chown -R "$VMCTL_USER:$VMCTL_GROUP" "$APP_DIR"
@@ -932,34 +932,21 @@ install_sudoers() {
   # The name of the file and the user of the rule are the ones of the
   # full-stack installation: the rule lets the agent user run the tool as the
   # runtime user and nothing else.
-  sudoers="/etc/sudoers.d/hermes-vmctl"
+  sudoers="/etc/sudoers.d/vmctl"
 
   cat > "$sudoers" <<EOF
 # Allow the agent user to run only vmctl as vmctl-runner.
-$HERMES_USER ALL=($VMCTL_USER) NOPASSWD: $APP_DIR/bin/vmctl *
+$AGENT_USER ALL=($VMCTL_USER) NOPASSWD: $APP_DIR/bin/vmctl *
 EOF
 
   chmod 440 "$sudoers"
   visudo -cf "$sudoers"
 }
 
-install_placeholder_vmctl() {
-  if [ -x "$APP_DIR/bin/vmctl" ]; then
-    log "vmctl already exists, skipping placeholder"
-    return 0
-  fi
-
-  log "Installing placeholder vmctl"
-
-  cat > "$APP_DIR/bin/vmctl" <<'EOF'
-#!/usr/bin/env python3
-import sys
-print("vmctl placeholder installed. Replace with real vmctl implementation.")
-print("args:", " ".join(sys.argv[1:]))
-EOF
-
-  chmod 750 "$APP_DIR/bin/vmctl"
-  chown "$VMCTL_USER:$VMCTL_GROUP" "$APP_DIR/bin/vmctl"
+verify_vmctl_source_tree() {
+  [ -x "$APP_DIR/bin/vmctl" ] || die "vmctl executable not found at $APP_DIR/bin/vmctl; deploy the complete release tree to /opt/vmctl before running the installer"
+  [ -f "$APP_DIR/bin/legacy_direct_esxi.py" ] || die "vmctl companion module not found at $APP_DIR/bin/legacy_direct_esxi.py; deploy the complete release tree to /opt/vmctl"
+  [ -f "$SCRIPT_DIR/../tools/render_vmctl_config.py" ] || die "Configuration renderer not found in the release tree"
 }
 
 build_esxi_ssh_cmd_prefix() {
@@ -1064,7 +1051,7 @@ API_PASS='$API_PASS'
 SSH_USER='$SSH_USER'
 SSH_PASS='$SSH_PASS'
 SSH_PUBKEY='$pubkey'
-HERMES_IP='$HERMES_IP'
+VMCTL_HOST_IP='$VMCTL_HOST_IP'
 DATASTORES='$DATASTORES'
 DEFAULT_DATASTORE='$DEFAULT_DATASTORE'
 SSH_ROLE='$SSH_ROLE'
@@ -1146,6 +1133,7 @@ verify_access() {
 
 main() {
   INSTALL_TMPDIR="$(make_private_tmpdir)" || die "Could not create a private temporary directory"
+  verify_vmctl_source_tree
   install_packages
   install_govc
   create_local_users
@@ -1153,7 +1141,7 @@ main() {
   generate_keys_and_passwords
   write_local_config
   install_sudoers
-  install_placeholder_vmctl
+  # The release tree must already be deployed at APP_DIR; never create a fake CLI.
   copy_and_run_esxi_bootstrap
   enforce_permissions
   verify_access
@@ -1165,8 +1153,8 @@ DONE.
 vmctl host:
   app dir:       $APP_DIR
   runner user:   $VMCTL_USER
-  agent user:    $HERMES_USER
-  sudoers:       /etc/sudoers.d/hermes-vmctl
+  agent user:    $AGENT_USER
+  sudoers:       /etc/sudoers.d/vmctl
 
 ESXi-side:
   API user:      $API_USER

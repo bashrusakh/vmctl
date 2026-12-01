@@ -19,7 +19,7 @@ SSH_USER="${SSH_USER:-vmctl-ssh}"
 SSH_PASS="${SSH_PASS:-}"
 SSH_PUBKEY="${SSH_PUBKEY:-}"
 
-HERMES_IP="${HERMES_IP:-}"
+VMCTL_HOST_IP="${VMCTL_HOST_IP:-}"
 DATASTORES="${DATASTORES:-datastore1}"
 DEFAULT_DATASTORE="${DEFAULT_DATASTORE:-datastore1}"
 
@@ -68,13 +68,13 @@ log "Privilege check passed: $root_detect_reason"
 [ -n "$API_PASS" ] || die "API_PASS is required"
 [ -n "$SSH_PASS" ] || die "SSH_PASS is required"
 [ -n "$SSH_PUBKEY" ] || die "SSH_PUBKEY is required"
-[ -n "$HERMES_IP" ] || die "HERMES_IP is required"
+[ -n "$VMCTL_HOST_IP" ] || die "VMCTL_HOST_IP is required"
 [ -n "$DATASTORES" ] || die "DATASTORES is required"
 [ -n "$DEFAULT_DATASTORE" ] || die "DEFAULT_DATASTORE is required"
 
 echo "$API_USER" | grep -Eq '^[A-Za-z][A-Za-z0-9._-]{0,31}$' || die "Invalid API_USER"
 echo "$SSH_USER" | grep -Eq '^[A-Za-z][A-Za-z0-9._-]{0,31}$' || die "Invalid SSH_USER"
-echo "$HERMES_IP" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || die "Invalid HERMES_IP"
+echo "$VMCTL_HOST_IP" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || die "Invalid VMCTL_HOST_IP"
 
 case "$SSH_ROLE" in
   Admin|ReadOnly|NoAccess) ;;
@@ -1094,9 +1094,9 @@ install_authorized_key() {
   touch "$auth_file"
 
   if [ "$INSTALL_HELPER" = "1" ]; then
-    opts="from=\"$HERMES_IP\",no-agent-forwarding,no-X11-forwarding,no-port-forwarding,no-pty,command=\"/bin/sh $STORE_DIR/esxi-helper.sh\""
+    opts="from=\"$VMCTL_HOST_IP\",no-agent-forwarding,no-X11-forwarding,no-port-forwarding,no-pty,command=\"/bin/sh $STORE_DIR/esxi-helper.sh\""
   else
-    opts="from=\"$HERMES_IP\",no-agent-forwarding,no-X11-forwarding,no-port-forwarding,no-pty"
+    opts="from=\"$VMCTL_HOST_IP\",no-agent-forwarding,no-X11-forwarding,no-port-forwarding,no-pty"
   fi
 
   if ! grep -qF "$SSH_PUBKEY" "$auth_file"; then

@@ -25,7 +25,7 @@ def install_env(**overrides):
     env = {
         "ESXI_HOST": "esxi.example.test",
         "SSH_USER": "vmctl-ssh",
-        "APP_DIR": "/srv/hermes-vmctl",
+        "APP_DIR": "/opt/vmctl",
         "DEFAULT_DATASTORE": "datastore1",
         "DEFAULT_NETWORK": "VM Network",
         "VM_DISK_FORMAT": "zeroedthick",
@@ -36,7 +36,7 @@ def install_env(**overrides):
         "MAX_DISK_GB": "300",
         "MAX_VMS_TOTAL": "20",
         "MAX_VMS_PER_REQUEST": "1",
-        "PROTECTED_VMS": "hermes,router",
+        "PROTECTED_VMS": "router",
         "VMCTL_TEMPLATES_JSON": json.dumps(TEMPLATES),
     }
     env.update(overrides)
@@ -68,7 +68,7 @@ def test_render_cfg_from_install_env_maps_esxi_settings(vmctl):
     assert cfg["esxi"]["host"] == "esxi.example.test"
     assert cfg["esxi"]["user"] == "vmctl-ssh"
     assert cfg["esxi"]["ssh_port"] == 22
-    assert cfg["esxi"]["ssh_key"] == "/srv/hermes-vmctl/secrets/vmctl_ssh_key"
+    assert cfg["esxi"]["ssh_key"] == "/opt/vmctl/secrets/vmctl_ssh_key"
     assert cfg["esxi"]["default_datastore"] == "datastore1"
     assert cfg["esxi"]["default_network"] == "VM Network"
     assert cfg["esxi"]["vm_disk_format"] == "zeroedthick"
@@ -90,7 +90,7 @@ def test_render_cfg_from_install_env_maps_lists_templates_and_limits(vmctl):
     cfg = expected_config(vmctl)
 
     assert cfg["allowed_networks"] == ["VM Network", "Management"]
-    assert cfg["protected_vms"] == ["hermes", "router"]
+    assert cfg["protected_vms"] == ["router"]
     assert cfg["templates"] == TEMPLATES
     assert cfg["limits"] == {
         "max_cpu": 8,

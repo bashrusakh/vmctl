@@ -23,12 +23,12 @@ def test_render_metadata_contains_instance_and_hostname(vmctl):
 
 
 def test_render_userdata_is_cloud_config_with_ssh_key(vmctl):
-    text = vmctl.render_userdata("hermes", "ssh-ed25519 AAAAKEY test@example")
+    text = vmctl.render_userdata("clouduser", "ssh-ed25519 AAAAKEY test@example")
 
     assert text.startswith("#cloud-config\n")
     userdata = yaml.safe_load(text.split("\n", 1)[1])
     user = userdata["users"][0]
-    assert user["name"] == "hermes"
+    assert user["name"] == "clouduser"
     assert user["groups"] == "wheel"
     assert user["shell"] == "/bin/bash"
     assert user["ssh_authorized_keys"] == ["ssh-ed25519 AAAAKEY test@example"]
@@ -54,7 +54,7 @@ def test_render_vmx_minimal_sets_hardware_and_markers(vmctl):
     assert parsed["ethernet0.networkName"] == "VM Network"
     assert parsed["ethernet0.addressType"] == "generated"
     assert parsed["guestinfo.vmctl.managed"] == "true"
-    assert parsed["guestinfo.vmctl.owner"] == "hermes"
+    assert parsed["guestinfo.vmctl.owner"] == "vmctl"
     assert parsed["guestinfo.vmctl.name"] == "vm1"
     assert parsed["guestinfo.vmctl.state_uuid"] == "uuid-1"
     assert parsed["guestinfo.vmctl.instance_id"] == "inst-1"

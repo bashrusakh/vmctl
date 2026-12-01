@@ -10,9 +10,9 @@ metadata:
     related_skills: [esxi-standalone-vmctl-delivery]
     required_commands: [vmctl]
     required_paths:
-      - /opt/hermes-vmctl/config/vmctl.yaml
-      - /opt/hermes-vmctl/state
-      - /opt/hermes-vmctl/state/deleted
+      - /opt/vmctl/config/vmctl.yaml
+      - /opt/vmctl/state
+      - /opt/vmctl/state/deleted
     credential_expectations:
       - ESXi/helper credentials are preconfigured by the installer.
       - vmctl runtime secrets are available to the execution user.
@@ -58,10 +58,10 @@ Every command of this procedure runs **in the runtime context of the
 installation**, as the runtime user:
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl <subcommand>
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl <subcommand>
 ```
 
-`vmctl-runner` and `/opt/hermes-vmctl` are the names of the **full-stack
+`vmctl-runner` and `/opt/vmctl` are the names of the **full-stack
 installation** — an example of one deployment. Replace them with the runtime
 user and the application directory of the installation in front of you; the
 rules below do not change.
@@ -77,7 +77,7 @@ Verify it once, before the first command that changes state:
 
 ```bash
 command -v vmctl
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl mode
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl mode
 ```
 
 **Prerequisites:** `vmctl` is installed and its configuration, secrets and
@@ -91,10 +91,10 @@ Five steps, in this order. Stop at the first one that fails.
 ### 1. Health gate
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl mode
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl preflight
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl doctor
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl list --all
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl mode
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl preflight
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl doctor
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl list --all
 ```
 
 `preflight` and `doctor` print a report on a terminal and the JSON when the
@@ -102,7 +102,7 @@ output is piped. The gate reads the JSON, because it runs them through a
 pipe:
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl preflight | cat
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl preflight | cat
 ```
 
 `--format json` forces the JSON and `--format text` forces the report,
@@ -124,7 +124,7 @@ memory, the disk size, the guest user and the guest-login key, so the
 command needs only a name and a template:
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl create \
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl create \
   --name vmctl-test-smoke-<timestamp> \
   --template <template>
 ```
@@ -136,7 +136,7 @@ its own has to be readable by the runtime user, with its private half at
 `0600`:
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl create \
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl create \
   --name vmctl-test-smoke-<timestamp> \
   --template <template> \
   --cpu 2 \
@@ -149,7 +149,7 @@ sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl create \
 ### 3. Status
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl status vmctl-test-smoke-<timestamp>
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl status vmctl-test-smoke-<timestamp>
 ```
 
 The create succeeded when the record reports the status `ready` and the phase
@@ -161,20 +161,20 @@ Delete the test VM and purge its tombstone. **Skip this step only when the
 operator asked to keep the test VM.**
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl delete vmctl-test-smoke-<timestamp> --force
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl delete vmctl-test-smoke-<timestamp> --force
 ```
 
 `purge` takes the **tombstone name**, not the name of the VM. `vmctl status`
 of the original name reports it:
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl status vmctl-test-smoke-<timestamp> | python3 -c 'import json,sys; print(json.load(sys.stdin)["deleted_name"])'
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl status vmctl-test-smoke-<timestamp> | python3 -c 'import json,sys; print(json.load(sys.stdin)["deleted_name"])'
 ```
 
 Pass that name to the purge:
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl purge <deleted_name>
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl purge <deleted_name>
 ```
 
 ### 5. Residual-state check
@@ -182,9 +182,9 @@ sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl purge <deleted_name>
 The installation has to be clean when the procedure ends:
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl list --all
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl reconcile
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl recover --dry-run
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl list --all
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl reconcile
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl recover --dry-run
 ```
 
 `reconcile` reports the datastore artifacts of a create that did not finish
@@ -195,8 +195,8 @@ without `--apply`.
 **When the report is not empty**, reconcile it — and only then:
 
 ```bash
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl reconcile --apply
-sudo -u vmctl-runner -H /opt/hermes-vmctl/bin/vmctl recover --apply
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl reconcile --apply
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl recover --apply
 ```
 
 Both are safe to repeat: an artifact that was already relocated is not moved

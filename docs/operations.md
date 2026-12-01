@@ -32,7 +32,7 @@ its status.
 | `purging` | The purge is in flight. |
 | `purged` | The tombstone is gone. The record is the receipt of the purge. |
 
-The state is kept in four directories below `<APP_DIR>/state`: `pending`,
+The state is kept in four directories below `/opt/vmctl/state`: `pending`,
 `active`, `deleted` and `failed`. The phase is the source of truth; the
 directory is the index of it.
 
@@ -158,6 +158,6 @@ as `manual_review` and left alone.
 
 ## The audit log
 
-Every create, delete and purge is written to `<APP_DIR>/logs/audit.log`, one
+Every create, delete and purge is written to `/opt/vmctl/logs/audit.log`, one
 JSON object per line, with the time, the operation, the VM, the entity, the
 stage and the result.

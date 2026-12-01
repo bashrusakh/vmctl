@@ -295,9 +295,9 @@ def test_an_explicit_user_wins_over_the_default(
     govc = FakeGovc()
     _install_seams(vmctl, monkeypatch, configured, helper, govc)
 
-    vmctl.create_vm(_create_args(user="hermes"))
+    vmctl.create_vm(_create_args(user="clouduser"))
 
-    assert _guest_user(govc) == "hermes"
+    assert _guest_user(govc) == "clouduser"
 
 
 @requires_ssh_keygen
@@ -547,7 +547,7 @@ def install_env(**overrides):
     env = {
         "ESXI_HOST": "esxi.example.test",
         "SSH_USER": "vmctl-ssh",
-        "APP_DIR": "/srv/hermes-vmctl",
+        "APP_DIR": "/opt/vmctl",
         "DEFAULT_DATASTORE": "datastore1",
         "DEFAULT_NETWORK": "VM Network",
         "VM_DISK_FORMAT": "thin",
@@ -558,7 +558,7 @@ def install_env(**overrides):
         "MAX_DISK_GB": "300",
         "MAX_VMS_TOTAL": "20",
         "MAX_VMS_PER_REQUEST": "1",
-        "PROTECTED_VMS": "hermes",
+        "PROTECTED_VMS": "router",
         "VMCTL_TEMPLATES_JSON": json.dumps(
             {
                 "alma10": {
@@ -582,18 +582,18 @@ def test_the_renderer_produces_the_defaults_of_the_create(vmctl):
 
     assert cfg["defaults"] == {
         "user": "vmctl",
-        "ssh_key_file": "/srv/hermes-vmctl/secrets/guest_ssh_key.pub",
+        "ssh_key_file": "/opt/vmctl/secrets/guest_ssh_key.pub",
     }
 
 
 def test_the_renderer_takes_the_guest_defaults_from_the_installer_environment(vmctl):
     """The installer environment supplies the guest user and the guest key."""
     cfg = vmctl.render_cfg_from_install_env(
-        install_env(GUEST_USER="hermes", GUEST_SSH_KEY_FILE="/root/.ssh/id_ed25519.pub")
+        install_env(GUEST_USER="clouduser", GUEST_SSH_KEY_FILE="/root/.ssh/id_ed25519.pub")
     )
 
     assert cfg["defaults"] == {
-        "user": "hermes",
+        "user": "clouduser",
         "ssh_key_file": "/root/.ssh/id_ed25519.pub",
     }
 
@@ -621,8 +621,8 @@ def test_the_installer_renders_the_same_defaults_as_the_renderer(vmctl, tmp_path
     proves that the delegation is in place and not only intended.
     """
     env = install_env(
-        GUEST_USER="hermes",
-        GUEST_SSH_KEY_FILE="/srv/hermes-vmctl/secrets/guest_ssh_key.pub",
+        GUEST_USER="clouduser",
+        GUEST_SSH_KEY_FILE="/opt/vmctl/secrets/guest_ssh_key.pub",
     )
 
     completed, app_dir = run_write_local_config(tmp_path, env)
@@ -638,7 +638,7 @@ def test_the_defaults_of_the_create_are_compared_by_the_drift_check(vmctl):
     """A default that differs from the installed one is drift."""
     expected = vmctl.render_cfg_from_install_env(install_env())
     live = json.loads(json.dumps(expected))
-    live["defaults"]["user"] = "hermes"
+    live["defaults"]["user"] = "clouduser"
 
     ok, details = vmctl._drift_summary(live, expected)
 

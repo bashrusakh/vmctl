@@ -24,51 +24,60 @@ Standalone virtual machine management for VMware ESXi — without vCenter.
 
 ## How it works
 
-`vmctl` is designed for a **standalone ESXi host**. vCenter is not required or used.
+`vmctl` targets a **standalone ESXi host**. vCenter is not required or used.
 
 The normal execution path uses the restricted, forced-command SSH helper installed on ESXi. The helper exposes only the operations `vmctl` needs. The direct ESXi backend is a break-glass option for helper recovery; it is disabled by default and requires both an explicit configuration setting and the `--allow-direct-esxi` flag.
 
-The management host runs the CLI and `govc`; the ESXi host stores the VM files and executes the helper operations. The tool does not need to run on a Hermes host: the Hermes VM and the full-stack installer are only one possible deployment.
+The management host runs the CLI and `govc`; the ESXi host stores VM files and executes helper operations. The tool does not depend on a particular agent platform or management product.
+
+The runtime directory is fixed at `/opt/vmctl` in the current version. Keep `APP_DIR=/opt/vmctl` in `install.env`. The installer rejects another value because the CLI itself reads its files from this path.
 
 ## Requirements
 
-- VMware ESXi 7.0 or newer, installed as a standalone host.
+- VMware ESXi 7.0 Enterprise or newer, installed as a standalone host.
 - A Linux management host.
 - Python 3.15 or newer and PyYAML.
 - `govc` available on the runtime user's `PATH`.
 - SSH connectivity from the management host to the ESXi helper account.
 
-The generic setup and filesystem permissions are covered in the [installation guide](./docs/installation.md).
-
 ## Installation
 
-There are two supported deployment paths:
+Choose one deployment path:
 
-1. **Generic installation** — install `vmctl` on any suitable Linux host and provide its configuration, secrets and runtime directories yourself. See the [installation guide](./docs/installation.md).
-2. **Full-stack installation** — use the bundled installer to prepare the Linux host, create the ESXi accounts and install the forced-command helper. This is optional. See the [bootstrap guide](./README.bootstrap.md).
+1. **Generic installation** — prepare the runtime account, configuration, secrets and ESXi helper yourself. See the [installation guide](./docs/installation.md).
+2. **Full-stack installation** — use the bundled installer to prepare the Linux host, create the ESXi accounts and install the forced-command helper. See the [bootstrap guide](./README.bootstrap.md).
 
 ### Quick start: full-stack installation
 
-Download the latest `hermes-vmctl-vX.Y.Z.tar.gz` archive from [GitHub Releases](https://github.com/bashrusakh/vmctl/releases/latest), then:
+The current published `v0.1.6` release asset retains the historical archive filename `hermes-vmctl-v0.1.6.tar.gz`. The installed application directory is `/opt/vmctl`; the archive filename does not determine the runtime path.
 
 ```bash
-tar -xzf hermes-vmctl-v<version>.tar.gz
-cd hermes-vmctl
+curl -fL https://github.com/bashrusakh/vmctl/releases/download/v0.1.6/hermes-vmctl-v0.1.6.tar.gz \
+  -o /tmp/vmctl-release.tar.gz
+tar -xzf /tmp/vmctl-release.tar.gz -C /tmp
+
+# The release archive expands into /tmp/hermes-vmctl.
+sudo install -d -m 750 /opt/vmctl
+sudo cp -a /tmp/hermes-vmctl/. /opt/vmctl/
+cd /opt/vmctl
 
 cp install.env.example install.env
 nano install.env
+# Set AGENT_USER to an existing local account and keep APP_DIR=/opt/vmctl.
 
 sudo scripts/install-full-stack.sh --env ./install.env
 
-# The installer reads install.env through --env but does not copy it.
-# vmctl also needs this file at its application path.
-sudo install -m 600 -o vmctl-runner -g vmctl install.env /opt/hermes-vmctl/install.env
+# The installer does not copy install.env; vmctl reads it from this path.
+sudo chown vmctl-runner:vmctl /opt/vmctl/install.env
+sudo chmod 600 /opt/vmctl/install.env
 
-vmctl preflight
-vmctl doctor
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl preflight
+sudo -u vmctl-runner -H /opt/vmctl/bin/vmctl doctor
 ```
 
-For an existing deployment, follow the upgrade instructions in the [bootstrap guide](./README.bootstrap.md).
+For a newer release, replace the tag and archive name with the matching asset on the [Releases page](https://github.com/bashrusakh/vmctl/releases).
+
+For an existing installation under the former path, follow [Migrating to /opt/vmctl](./README.bootstrap.md#migrating-to-optvmctl).
 
 ## Create a VM
 
@@ -111,7 +120,7 @@ vmctl create \
 | `mode` | Show the effective backend mode and ESXi target. |
 | `sync-check` | Compare the live configuration with the installer environment. |
 
-`delete` is a recoverable move, not permanent removal. It preserves the VM directory under the datastore's tombstone area. `purge` is the separate, destructive operation that removes that tombstone. VMs listed in `protected_vms` cannot be deleted.
+`delete` is a recoverable move, not permanent removal. It preserves the VM directory under the datastore's tombstone area. `purge` is the separate, destructive operation that removes that tombstone. Only names explicitly listed in `protected_vms` are protected from deletion.
 
 The complete syntax, options and output contracts are in the [CLI reference](./docs/cli.md).
 
@@ -150,8 +159,8 @@ See the [operations guide](./docs/operations.md) and [troubleshooting guide](./d
 
 | Document | Covers |
 | --- | --- |
-| [Installation guide](./docs/installation.md) | Generic installation, runtime identity, directory layout and permissions. |
-| [Bootstrap guide](./README.bootstrap.md) | Optional full-stack installer, ESXi bootstrap and upgrade procedure. |
+| [Installation guide](./docs/installation.md) | Generic installation, runtime identity, fixed paths and permissions. |
+| [Bootstrap guide](./README.bootstrap.md) | Full-stack installer, ESXi bootstrap, upgrade and migration. |
 | [CLI reference](./docs/cli.md) | Commands, options, output formats and exit codes. |
 | [Configuration reference](./docs/configuration.md) | `vmctl.yaml`, secrets and `install.env`. |
 | [Operations](./docs/operations.md) | VM lifecycle, state phases, quotas, diagnostics and recovery. |
@@ -162,14 +171,13 @@ See the [operations guide](./docs/operations.md) and [troubleshooting guide](./d
 
 | Document | Covers |
 | --- | --- |
-| [Development guide](./docs/development.md) | Repository structure, dependencies, tests and releases. |
+| [Development guide](./docs/development.md) | Architecture, dependencies, tests and releases. |
 | [Contributing](./CONTRIBUTING.md) | Contribution workflow, coding conventions and issue triage. |
 | [Agent instructions](./AGENTS.md) | Repository-specific guidance for coding agents. |
 
-### Project history
+### Release history
 
 - [Changelog](./CHANGELOG.md)
-- [Integration and test log](./docs/BUGFIX_LIST_TEST_PHASE.md) — chronological engineering notes, not an operator procedure.
 
 ---
 

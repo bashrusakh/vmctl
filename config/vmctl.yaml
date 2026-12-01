@@ -2,7 +2,7 @@ esxi:
   host: ESXI_HOST_OR_IP
   user: vmctl-ssh
   ssh_port: 22
-  ssh_key: /opt/hermes-vmctl/secrets/vmctl_ssh_key
+  ssh_key: /opt/vmctl/secrets/vmctl_ssh_key
   default_datastore: datastore1
   default_network: VM Network
   vm_disk_format: thin
@@ -58,16 +58,9 @@ defaults:
   # private key is the same path without a trailing ".pub"; it must exist, be
   # readable and have 0600 permissions. A default key is validated exactly
   # like a key given on the command line.
-  ssh_key_file: /opt/hermes-vmctl/secrets/guest_ssh_key.pub
+  ssh_key_file: /opt/vmctl/secrets/guest_ssh_key.pub
 
-protected_vms:
-  - hermes
-  - router
-  - dns
-  - backup
-  - vcenter
-  - openclaw
-  - moltis
+protected_vms: []
 
 security:
   allow_direct_esxi: false

@@ -3,7 +3,7 @@
 `bin/vmctl` is an extension-less script that computes every runtime path from a
 hardcoded `BASE` at import time, so the module is loaded from its file path and
 its path constants are redirected into a per-test sandbox. Nothing in the suite
-is allowed to touch `/opt/hermes-vmctl` or the real filesystem.
+is allowed to touch `/opt/vmctl` or the real filesystem.
 
 The suite also runs the program, so it runs on the interpreter the program
 supports. The check of the program runs here, before the program is loaded and
@@ -121,7 +121,7 @@ def sandbox(tmp_path, vmctl, monkeypatch):
     module constant at call time, so patching the constants is enough to
     redirect the secrets and install.env files as well.
     """
-    base = tmp_path / "hermes-vmctl"
+    base = tmp_path / "vmctl"
     for sub in ("config", "secrets", "state", "locks", "logs"):
         (base / sub).mkdir(parents=True)
 
@@ -185,7 +185,7 @@ def cfg():
             "max_vms_total": 20,
             "max_vms_per_request": 1,
         },
-        "protected_vms": ["hermes"],
+        "protected_vms": ["router"],
         "security": {"allow_direct_esxi": False},
         "delete": {"deleted_dir": "_deleted"},
     }

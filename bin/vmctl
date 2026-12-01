@@ -71,7 +71,7 @@ require_supported_python()
 
 import yaml  # noqa: E402  (after the version check: the check has to come first)
 
-BASE = pathlib.Path('/opt/hermes-vmctl')
+BASE = pathlib.Path('/opt/vmctl')
 CFG_PATH = BASE / 'config' / 'vmctl.yaml'
 INSTALL_ENV_PATH = BASE / 'install.env'
 SECRETS_PATH = BASE / 'secrets' / 'esxi.env'
@@ -79,6 +79,8 @@ STATE = BASE / 'state'
 LOCKS = BASE / 'locks'
 AUDIT = BASE / 'logs' / 'audit.log'
 VERSION = '0.1.6'
+VMCTL_OWNER = 'vmctl'
+LEGACY_OWNER = 'hermes'  # Read-only compatibility with markers written by older releases.
 
 VM_RE = re.compile(r'\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}\Z')
 HOST_LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
@@ -211,7 +213,7 @@ def render_cfg_from_install_env(ienv: dict):
             'host': ienv.get('ESXI_HOST'),
             'user': ienv.get('SSH_USER'),
             'ssh_port': 22,
-            'ssh_key': f"{ienv.get('APP_DIR', '/opt/hermes-vmctl')}/secrets/vmctl_ssh_key",
+            'ssh_key': f"{ienv.get('APP_DIR', '/opt/vmctl')}/secrets/vmctl_ssh_key",
             'default_datastore': ienv.get('DEFAULT_DATASTORE'),
             'default_network': ienv.get('DEFAULT_NETWORK'),
             'vm_disk_format': ienv.get('VM_DISK_FORMAT', 'thin'),
@@ -234,7 +236,7 @@ def render_cfg_from_install_env(ienv: dict):
             'user': ienv.get('GUEST_USER') or DEFAULT_GUEST_USER,
             'ssh_key_file': (
                 ienv.get('GUEST_SSH_KEY_FILE')
-                or f"{ienv.get('APP_DIR', '/opt/hermes-vmctl')}/secrets/{DEFAULT_GUEST_KEY_NAME}.pub"
+                or f"{ienv.get('APP_DIR', '/opt/vmctl')}/secrets/{DEFAULT_GUEST_KEY_NAME}.pub"
             ),
         },
         'protected_vms': _csv_value(ienv.get('PROTECTED_VMS', '')),
@@ -348,13 +350,13 @@ def assert_no_install_env_drift(cfg):
         raise RuntimeError(
             'install.env drift detected: '
             + details
-            + '. Run: sudo scripts/install-full-stack.sh --env /opt/hermes-vmctl/install.env'
+            + '. Run: sudo scripts/install-full-stack.sh --env /opt/vmctl/install.env'
         )
 
 
 def audit_log(operation, vm_name, state_uuid, stage, result, error=None, next_action=None):
     rec = {
-        'ts': nowz(), 'actor': 'hermes', 'operation': operation, 'vm_name': vm_name,
+        'ts': nowz(), 'actor': 'vmctl', 'operation': operation, 'vm_name': vm_name,
         'state_uuid': state_uuid, 'stage': stage, 'result': result,
     }
     if error:
@@ -934,7 +936,7 @@ def sanitize_or_render_vmx(template_vmx_text, vm_name, cpu, ram_mb, network, sta
         'ethernet0.addressType': 'generated', 'ethernet0.startConnected': 'TRUE',
         'vcpu.hotadd': 'TRUE' if cpu_hot_add else 'FALSE',
         'mem.hotadd': 'TRUE' if memory_hot_add else 'FALSE',
-        'guestinfo.vmctl.managed': 'true', 'guestinfo.vmctl.owner': 'hermes', 'guestinfo.vmctl.name': vm_name,
+        'guestinfo.vmctl.managed': 'true', 'guestinfo.vmctl.owner': VMCTL_OWNER, 'guestinfo.vmctl.name': vm_name,
         'guestinfo.vmctl.state_uuid': state_uuid, 'guestinfo.vmctl.instance_id': instance_id,
         'guestinfo.vmctl.created_at': created_at,
     }
@@ -1011,7 +1013,7 @@ def render_vmx_minimal(vm_name, cpu, ram_mb, network, state_uuid, instance_id, c
         'ethernet0.addressType': 'generated',
         'ethernet0.startConnected': 'TRUE',
         'guestinfo.vmctl.managed': 'true',
-        'guestinfo.vmctl.owner': 'hermes',
+        'guestinfo.vmctl.owner': VMCTL_OWNER,
         'guestinfo.vmctl.name': vm_name,
         'guestinfo.vmctl.state_uuid': state_uuid,
         'guestinfo.vmctl.instance_id': instance_id,
@@ -1705,7 +1707,8 @@ def _parse_managed_markers(env, vm_name):
     m_name = _extract_guestinfo_value(blob, 'guestinfo.vmctl.name')
     m_uuid = _extract_guestinfo_value(blob, 'guestinfo.vmctl.state_uuid')
     m_inst = _extract_guestinfo_value(blob, 'guestinfo.vmctl.instance_id')
-    ok = (str(m_managed).lower()=='true' and str(m_owner).lower()=='hermes' and m_name==vm_name and bool(m_uuid) and bool(m_inst))
+    owner = str(m_owner).lower()
+    ok = (str(m_managed).lower() == 'true' and owner in {VMCTL_OWNER, LEGACY_OWNER} and m_name == vm_name and bool(m_uuid) and bool(m_inst))
     return ok, {'managed':m_managed,'owner':m_owner,'name':m_name,'state_uuid':m_uuid,'instance_id':m_inst}
 
 
@@ -2791,7 +2794,7 @@ def recover_vm(args):
         if str(markers.get('managed')).lower() != 'true':
             actions.append({'vm_name': vm_name, 'vmid': vm.get('vmid'), 'action': 'skip', 'reason': 'not_vmctl_managed'})
             continue
-        if str(markers.get('owner')).lower() != 'hermes':
+        if str(markers.get('owner')).lower() not in {VMCTL_OWNER, LEGACY_OWNER}:
             actions.append({'vm_name': vm_name, 'vmid': vm.get('vmid'), 'action': 'manual_review', 'reason': 'owner_mismatch'})
             continue
         if not markers.get('name') or not markers.get('state_uuid') or not markers.get('instance_id'):
@@ -4143,7 +4146,7 @@ def cmd_sync_check(args):
         'details': details,
         'config_path': str(CFG_PATH),
         'install_env_path': str(INSTALL_ENV_PATH),
-        'apply_hint': 'sudo scripts/install-full-stack.sh --env /opt/hermes-vmctl/install.env',
+        'apply_hint': 'sudo scripts/install-full-stack.sh --env /opt/vmctl/install.env',
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
     if not ok:

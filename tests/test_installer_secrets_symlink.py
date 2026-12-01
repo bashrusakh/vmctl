@@ -77,7 +77,7 @@ def stub_bin(tmp_path):
 @pytest.fixture
 def app_dir(tmp_path):
     """The application directory of a fake installation."""
-    base = tmp_path / "hermes-vmctl"
+    base = tmp_path / "vmctl"
     (base / "secrets").mkdir(parents=True)
     (base / "config").mkdir(parents=True)
     return base

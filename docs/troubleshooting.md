@@ -32,7 +32,7 @@ Read the message: it names the value that was refused.
 ## The configuration and the installer environment drift apart
 
 ```text
-vmctl: install.env drift detected: <what differs>. Run: sudo scripts/install-full-stack.sh --env /opt/hermes-vmctl/install.env
+vmctl: install.env drift detected: <what differs>. Run: sudo scripts/install-full-stack.sh --env /opt/vmctl/install.env
 ```
 
 The configuration and the installer environment are two views of the same
@@ -51,10 +51,10 @@ host; the call goes over SSH as the helper account.
 
 | Cause | What to do |
 | --- | --- |
-| The helper of an earlier release is still installed. It does not have `probe-vm`, an exclusive `mkdir-vm` and the idempotent `soft-delete` and `purge`. | Run the ESXi-side bootstrap again — see the [bootstrap guide](../README.bootstrap.md#updating-the-esxi-side-of-an-existing-installation). |
+| The helper of an earlier release is still installed. It does not have `probe-vm`, an exclusive `mkdir-vm` and the idempotent `soft-delete` and `purge`. | Run the ESXi-side bootstrap again — see the [bootstrap guide](../README.bootstrap.md#updating-only-the-esxi-side). |
 | The public half of the vmctl → ESXi helper keypair is not the one in the `authorized_keys` of the helper account. | Install it, or point `ESXI_SSH_KEY` at the private key that belongs to it. |
 | The helper account was locked, or its password changed. | Synchronise the account on the ESXi host and check the credentials. |
-| The `from=` restriction of the `authorized_keys` names another address. | Set `HERMES_IP` to the address of the vmctl host and run the bootstrap again. |
+| The `from=` restriction of the `authorized_keys` names another address. | Set `VMCTL_HOST_IP` to the address of the vmctl host and run the bootstrap again. |
 
 ## The guest never becomes ready
 

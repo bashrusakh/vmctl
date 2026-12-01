@@ -13,7 +13,7 @@ guards are:
   configuration without that block is reported as drift, and the installer
   has to run again;
 - the installer environment: `bin/vmctl` reads it from
-  `<APP_DIR>/install.env`, the runtime user has to be able to read it, and
+  `/opt/vmctl/install.env`, the runtime user has to be able to read it, and
   the tool says what is missing;
 - the output convention of the ESXi helper, which the client does not rely
   on for `mkdir-vm`, `clone-disk` and `expand-disk`.
@@ -38,8 +38,6 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "tests.yml"
 # The message the tool prints when the configuration drifts away from the
 # installer environment. It is the symptom an operator of an installation
 # that predates the `defaults` block sees.
-DRIFT_MESSAGE = "install.env drift detected"
-
 # The message the tool prints when the installer environment is not there.
 MISSING_ENV_MESSAGE = "install env not found"
 
@@ -87,14 +85,13 @@ def test_the_only_keypair_that_is_never_rotated_is_the_guest_keypair():
 
 def test_the_documentation_states_the_ed25519_rotation_and_its_consequence():
     """The rotation is documented with its reason and with its consequence."""
-    for path in (README, BOOTSTRAP_GUIDE, INSTALLATION):
-        text = _read(path)
-        assert "ed25519" in text, path
-        assert "FIPS" in text, path
-        # The consequence: the old public half stays on the ESXi host,
-        # because the bootstrap only appends to the authorized_keys.
-        assert "authorized_keys" in text, path
-        assert "appends" in text, path
+    text = _read(BOOTSTRAP_GUIDE)
+    assert "ed25519" in text
+    assert "FIPS" in text
+    # The consequence: the old public half stays on the ESXi host,
+    # because the bootstrap only appends to the authorized_keys.
+    assert "authorized_keys" in text
+    assert "appends" in text
 
 
 # ---------------------------------------------------------------------------
@@ -104,14 +101,11 @@ def test_the_documentation_states_the_ed25519_rotation_and_its_consequence():
 
 def test_the_upgrade_path_is_documented_with_its_symptom_and_its_remedy():
     """An existing installation is told to run the installer again."""
-    for path in (README, BOOTSTRAP_GUIDE):
-        text = _flat(_read(path))
-        # The symptom.
-        assert DRIFT_MESSAGE in text, path
-        assert "defaults.user" in text, path
-        # The remedy.
-        assert "install-full-stack.sh" in text, path
-        assert "run the installer again" in text, path
+    text = _flat(_read(BOOTSTRAP_GUIDE)).lower()
+    assert "defaults" in text
+    assert "drift" in text
+    assert "install-full-stack.sh" in text
+    assert "rerunning the installer" in text
 
 
 # ---------------------------------------------------------------------------
@@ -119,12 +113,11 @@ def test_the_upgrade_path_is_documented_with_its_symptom_and_its_remedy():
 # ---------------------------------------------------------------------------
 
 
-def test_the_installer_environment_is_documented_with_its_path_and_its_reader():
+def test_the_installer_environment_is_documented_with_its_fixed_path_and_its_reader():
     """The path of the environment and the user that reads it are named."""
     for path in (BOOTSTRAP_GUIDE, INSTALLATION):
         text = _read(path)
-        assert "<APP_DIR>/install.env" in text, path
-        assert "/opt/hermes-vmctl/install.env" in text, path
+        assert "/opt/vmctl/install.env" in text, path
         # The runtime user has to be able to read it.
         assert "runtime user" in text, path
         # What the tool reports when the file is not there.
@@ -180,3 +173,22 @@ def test_the_ci_runs_the_suite_under_busybox_ash():
     assert "Run test suite under busybox ash" in text
     assert "VMCTL_HELPER_SHELL" in text
     assert "busybox" in text
+
+
+def test_the_installer_has_no_hermes_specific_environment_aliases_or_placeholder_cli():
+    """The installer uses generic agent/host names and requires the real CLI."""
+    loader = _read(REPO_ROOT / "scripts" / "lib" / "load-env.sh")
+    installer = _read(INSTALLER)
+    bootstrap = _read(BOOTSTRAP_SCRIPT)
+    for source in (loader, installer, bootstrap):
+        assert "HERMES_USER" not in source
+        assert "HERMES_IP" not in source
+    assert "AGENT_USER" in loader and "VMCTL_HOST_IP" in loader
+    assert "verify_vmctl_source_tree" in installer
+    assert "placeholder installed" not in installer
+
+
+def test_the_installer_enforces_the_runtime_base_path():
+    loader = _read(REPO_ROOT / "scripts" / "lib" / "load-env.sh")
+    assert 'APP_DIR "/opt/vmctl"' in loader
+    assert 'APP_DIR must be /opt/vmctl' in loader

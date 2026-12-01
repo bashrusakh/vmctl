@@ -1,199 +1,82 @@
-# vmctl - AI Agent Reference
+# Agent instructions for vmctl
 
-## Core Purpose
+## Project
 
-Project purpose: vmctl is a modern CLI tool for creating, managing, and
-operating virtual machines on standalone ESXi without vCenter.
+`vmctl` manages virtual machines on a standalone VMware ESXi host without vCenter. It runs on a separate Linux management host and connects to ESXi over SSH and the vSphere API.
 
-The tool runs on any suitable Linux host against one ESXi host over SSH. The
-Hermes VM and the full-stack installer are one deployment of it, not a
-requirement of it.
+The supported backend is the restricted forced-command helper on ESXi. `bin/legacy_direct_esxi.py` is a break-glass backend; it must remain disabled unless both the configuration and the explicit CLI flag permit it.
 
-## Architecture Overview
+The runtime base path is fixed at `/opt/vmctl` in `bin/vmctl`. The installer enforces `APP_DIR=/opt/vmctl`.
 
-`vmctl` is one Python program, `bin/vmctl`. It holds the CLI, the state
-model, the calls to the ESXi helper and the checks of `preflight` and
-`doctor`. The installation is two POSIX shell scripts, and the tests are
-pytest.
+## Important entry points
 
-- `bin/vmctl` — the program. The CLI is built by `_run()`, the state model
-  by the `_canonical_*` functions, the ESXi calls by `run_esxi_helper`.
-- `bin/legacy_direct_esxi.py` — the break-glass direct backend. It is
-  disabled unless both `security.allow_direct_esxi` and `--allow-direct-esxi`
-  are set.
-- `scripts/install-full-stack.sh` — the full-stack installer of the vmctl
-  host. It uses `scripts/lib/load-env.sh`.
-- `scripts/bootstrap-esxi-side.sh` — the ESXi-side bootstrap that installs
-  the forced-command helper on the ESXi host.
-- `tools/render_vmctl_config.py` — renders the configuration from the
-  installer environment. It delegates to `render_cfg_from_install_env()` of
-  `bin/vmctl`, so the two cannot drift apart.
-
-## Tech Stack
-
-- **Python** (language) — 3.15 or newer (the supported range is 3.15 to
-  3.15.2); the program uses `bytes | None` and `list[str]` annotations.
-  Evidence: `bin/vmctl`.
-- **PyYAML** (runtime dependency) — the configuration is YAML.
-- **ESXi** (platform) — 7.0 or newer, standalone. Evidence: `README.md`.
-- **POSIX shell** — the installer and the ESXi-side bootstrap run under
-  `/bin/sh` on the ESXi host, where it is busybox ash.
-- **pytest** (development dependency) — the test suite.
-
-## Repository Layout
-
-| Path | Role |
+| Path | Purpose |
 | --- | --- |
-| `bin/vmctl` | The program: CLI, state model, ESXi helper calls, diagnostics. |
-| `bin/legacy_direct_esxi.py` | The break-glass direct backend. |
-| `config/vmctl.yaml` | An example of the configuration. |
-| `docs/` | The documentation and the engineering records. |
-| `install.env.example` | The annotated template of the installer environment. |
-| `scripts/install-full-stack.sh` | The full-stack installer of the vmctl host. |
-| `scripts/bootstrap-esxi-side.sh` | The ESXi-side bootstrap: the forced-command helper. |
-| `scripts/lib/load-env.sh` | The shell helpers the scripts share. |
-| `skills/devops/vmctl-ops/` | The post-install operational skill for an agent. |
-| `tests/` | The test suite. |
-| `tools/render_vmctl_config.py` | Renders the configuration from the installer environment. |
+| `bin/vmctl` | CLI, configuration, VM state, helper client and diagnostics. |
+| `bin/legacy_direct_esxi.py` | Break-glass direct ESXi backend. |
+| `scripts/install-full-stack.sh` | Installer for the Linux management host and ESXi bootstrap. |
+| `scripts/bootstrap-esxi-side.sh` | ESXi-side bootstrap; runs under BusyBox ash. |
+| `scripts/lib/load-env.sh` | Shared installer environment loader and validation. |
+| `tools/render_vmctl_config.py` | Delegates to the canonical configuration renderer in `bin/vmctl`. |
+| `tests/` | Unit, integration and documentation tests. |
+| `skills/devops/vmctl-ops/` | Post-install operational skill for an agent. |
 
-The documentation map — which document owns which topic — is in the
-[README](./README.md#documentation).
+## Documentation ownership
 
-## Runtime Entry Points
+Use one canonical document per topic. Link to it instead of copying its contents.
 
-- `bin/vmctl` — the CLI. The subcommands are `create`, `status`, `list`,
-  `delete`, `purge`, `recover`, `reconcile`, `preflight`, `mode`, `doctor`
-  and `sync-check`. The syntax of each is in the
-  [CLI reference](./docs/cli.md).
-- `scripts/install-full-stack.sh` — the full-stack installer. It takes
-  `--env <file>` and `--dry-run`.
-- `scripts/bootstrap-esxi-side.sh` — the ESXi-side bootstrap. It reads the
-  environment from the file it is given and installs the helper.
-- `.github/workflows/tests.yml` — the test suite on the supported Python
-  range, from 3.15 to 3.15.2.
+| Topic | Source of truth |
+| --- | --- |
+| Project overview | [README.md](./README.md) |
+| Generic/manual installation | [docs/installation.md](./docs/installation.md) |
+| Full-stack installer and ESXi bootstrap | [README.bootstrap.md](./README.bootstrap.md) |
+| CLI syntax and options | [docs/cli.md](./docs/cli.md) |
+| Configuration and environment variables | [docs/configuration.md](./docs/configuration.md) |
+| VM lifecycle and recovery | [docs/operations.md](./docs/operations.md) |
+| Error handling | [docs/troubleshooting.md](./docs/troubleshooting.md) |
+| Development and tests | [docs/development.md](./docs/development.md) |
+| Contribution process | [CONTRIBUTING.md](./CONTRIBUTING.md) |
+| Release history | [CHANGELOG.md](./CHANGELOG.md) |
 
-## Build / Dev Commands
+## Working rules
 
-The developer commands of the repository are in the
-[development guide](./docs/development.md). The ones an agent needs:
+- Inspect the implementation and relevant tests before changing behavior or documentation.
+- Do not guess about behavior, supported options, paths, defaults or compatibility.
+- Keep changes focused. Do not add unrelated refactors.
+- Preserve the existing architecture; do not add dependencies, frameworks or runtime services unless the task requires them.
+- Do not silently change behavior outside the task scope.
+- Never commit secrets, credentials, private keys, local configuration or generated runtime data.
+- Do not bypass tests or CI. If a check cannot run, report the exact command and the reason.
+- Keep documented commands, flags, paths and examples aligned with the code.
+- Do not create issues, releases, tags or pull requests unless explicitly requested.
+
+## Implementation constraints
+
+- The CLI is a single script, `bin/vmctl`. Keep the project architecture simple.
+- The Python minimum is declared by `MIN_PYTHON_VERSION` in `bin/vmctl`; the installer reads the same value.
+- PyYAML is the only Python runtime dependency. Test dependencies are listed separately in `requirements-dev.txt`.
+- `tools/render_vmctl_config.py` must delegate to `render_cfg_from_install_env()` in `bin/vmctl`. Do not create another configuration renderer.
+- The installer is Bash. The ESXi-side bootstrap runs under BusyBox ash; the forced-command helper it installs must remain POSIX-clean.
+- Derive CLI command and option documentation from the actual parser. The documentation tests check links, invocations, runtime-version claims and important installer contracts.
+
+## Validation
+
+For code, CLI or documentation changes, run the full suite:
 
 ```bash
-# the test suite
-python3 -m pytest
-
-# the suite a second time under a POSIX-only shell, because the ESXi helper
-# runs under /bin/sh on the host, where it is busybox ash
-VMCTL_HELPER_SHELL=busybox python3 -m pytest
-
-# the test dependencies
 python3 -m pip install -r requirements-dev.txt
+python3 -m pytest
+VMCTL_HELPER_SHELL=busybox python3 -m pytest
 ```
 
-## Testing Expectations
+Integration tests require an explicitly configured ESXi host and are skipped by default:
 
-The suite is pytest-based, lives in `tests/` and needs no ESXi host, no
-credentials and no network access.
+```bash
+VMCTL_RUN_INTEGRATION=1 python3 -m pytest -m integration
+```
 
-- The full suite: `python3 -m pytest`
-- The POSIX-shell run: `VMCTL_HELPER_SHELL=busybox python3 -m pytest`
-- The integration tests, which need a live ESXi host, are marked
-  `integration` and are skipped by default. Opt in with
-  `VMCTL_RUN_INTEGRATION=1 python3 -m pytest -m integration`.
+Do not run integration tests against an unspecified or production host.
 
-Two of the tests read the documentation and check it against the code:
-`tests/test_docs_links.py` checks that every relative link resolves, and
-`tests/test_docs_commands.py` checks that every documented command and
-option exists in the parser of `bin/vmctl`. A change of the CLI that is not
-reflected in the documentation fails the suite.
+## Before reporting completion
 
-- Only use test commands found in repository evidence.
-- If tests cannot run, report the exact command and exact error.
-
-## Agent Constraints
-
-Follow these strict rules when working in this repository:
-- Read `AGENTS.md` / `agents.md` and `CONTRIBUTING.md` before commit/PR work.
-- Do not guess. Check files before answering or changing behavior.
-- Inspect the current repository state before editing.
-- Check nearby implementation and tests before changing behavior.
-- Reuse existing project style and architecture.
-- Do not invent commands.
-- Do not make unrelated refactors.
-- Do not silently change behavior outside the task scope.
-- Do not bypass tests or CI.
-- Do not commit secrets.
-- Do not introduce new dependencies, frameworks, tooling, generated files, or large artifacts unless the change explicitly requires it.
-- Do not run git or GitHub write commands unless the user explicitly asks.
-- Do not create, apply, rename, or remove labels unless the user explicitly asks; labels are contributor- and maintainer-owned. Follow the type-label convention in CONTRIBUTING.md.
-- Only commit, open PRs, create issues, create tags, or create releases when explicitly asked by the user.
-
-## Development Rules
-
-- The program has no `setup.py` and no package layout: it is run as
-  `bin/vmctl`.
-- The baseline of the program is declared once, as `MIN_PYTHON_VERSION` of
-  `bin/vmctl`. The installer reads the same constant.
-- The runtime dependency of the program is PyYAML, and it is deliberately not
-  pinned: the interpreter of the runtime user decides which build is used.
-  The test dependencies are pinned in `requirements-dev.txt`.
-- The configuration of the installation is rendered from the installer
-  environment by one function, `render_cfg_from_install_env()` of
-  `bin/vmctl`. Nothing else may render it.
-- A command list, an option list or a table of the CLI must be derived from
-  the parser of the program, never written by hand. A hand-written list is a
-  second source of truth, and it drifts away from the program exactly when
-  the program changes.
-
-## Documentation Maintenance
-
-Project structure changes over time. AGENTS.md and CONTRIBUTING.md are
-guidance, not a replacement for checking the actual tree. If project
-structure, commands, architecture, test flow, contribution rules, release
-flow, or important entry points change, update the relevant Markdown file in
-the same PR. Keep docs useful and stable, and keep Markdown updates small.
-Do not duplicate the full file tree unless the project explicitly requires
-it. Describe stable conventions and important entry points, not every file.
-
-One topic has one home. When a document answers a question, the other
-documents link to it instead of repeating the answer.
-
-Every command, path, option and version reference has to match the current
-code. The test suite checks the two kinds that can rot silently: the
-relative links of the Markdown files and the `vmctl` commands and options
-they name.
-
-## PR / Review Expectations
-
-Create focused changes and include test evidence when available; avoid direct pushes to protected branches.
-
-Before PR work:
-- Check git status.
-- Review the full diff.
-- Make sure only intended files are included.
-- Make sure the branch is based on the repository's current default branch.
-- Run the narrowest relevant tests/checks from repository evidence.
-- If tests cannot run, report the exact command and exact error.
-- Include summary, why/context, and validation/tests run.
-- Include screenshots or manual verification steps for UI changes when relevant.
-- Do not apply labels unless the user explicitly asks; follow the type-label convention in CONTRIBUTING.md.
-- Do not mark work as ready if checks are unknown or failing.
-
-## Issue Rules
-
-- Only open an issue when the user explicitly asks.
-- Verify the problem against the current code/state first.
-- Search existing issues if possible.
-- Describe facts only: actual behavior, expected behavior, reproduction steps, affected screen/API/module, and logs or screenshots when useful.
-- Do not invent root cause; label a suspected root cause clearly as a hypothesis.
-- Keep the issue actionable and specific.
-
-## Release / Tag Rules
-
-- Only create or update a tag/release when the user explicitly asks.
-- Never treat a release as complete if the GitHub Release body is empty, placeholder, too thin, or unreviewed auto-generated-only notes.
-- Open and read the created release before reporting completion.
-- Compare the release notes with the previous release quality when a previous release exists.
-- If GitHub Actions created a release without proper notes, update the release body before reporting completion.
-- Do not invent changelog entries.
-- Use commits, merged PRs, linked issues, tags, release history, and actual diffs only.
-- Before marking release work as done, verify the GitHub Release page has the correct tag, title, body, and assets.
+State which files changed, which checks actually ran, and any checks that could not be run. Do not claim tests passed without running them.

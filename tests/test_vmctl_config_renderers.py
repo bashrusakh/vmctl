@@ -41,7 +41,7 @@ def install_env(**overrides):
     env = {
         "ESXI_HOST": "esxi.example.test",
         "SSH_USER": "vmctl-ssh",
-        "APP_DIR": "/srv/hermes-vmctl",
+        "APP_DIR": "/opt/vmctl",
         "DEFAULT_DATASTORE": "datastore1",
         "DEFAULT_NETWORK": "VM Network",
         "VM_DISK_FORMAT": "zeroedthick",
@@ -52,7 +52,7 @@ def install_env(**overrides):
         "MAX_DISK_GB": "300",
         "MAX_VMS_TOTAL": "20",
         "MAX_VMS_PER_REQUEST": "1",
-        "PROTECTED_VMS": "hermes,router",
+        "PROTECTED_VMS": "router",
         "VMCTL_TEMPLATES_JSON": json.dumps(TEMPLATES),
     }
     env.update(overrides)

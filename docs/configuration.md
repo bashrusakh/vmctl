@@ -5,9 +5,8 @@
 environment (`install.env`) is the third input: it is the source the
 configuration is rendered from, and the tool compares the two.
 
-The paths below use `<APP_DIR>` for the application directory. It is
-`/opt/hermes-vmctl` in the full-stack installation — an example of that
-deployment, not a requirement of the tool.
+The CLI uses the fixed runtime directory `/opt/vmctl`, defined in `bin/vmctl`.
+The installer requires `APP_DIR=/opt/vmctl`; another value is rejected.
 
 ## `config/vmctl.yaml`
 
@@ -80,7 +79,7 @@ selected template, not from here.
 
 ### `protected_vms`
 
-The names `vmctl delete` refuses to delete.
+The names `vmctl delete` refuses to delete. The installer example defaults to an empty list: no VM names are protected until the operator explicitly adds critical names.
 
 ### `security`
 
@@ -134,7 +133,7 @@ apart, and `vmctl sync-check` reports the drift.
 | `VMCTL_TEMPLATES_JSON` | The templates of the installation, as a JSON object. Each template names its `datastore`, `path`, `vmx` and `disk`, and may name `disk_gb`, `allowed_datastores` and `defaults`. |
 | `GUEST_USER` | The guest user cloud-init creates in the new VMs — the fallback of `--user`. |
 | `GUEST_SSH_KEY_FILE` | The **public** key of the guest-login keypair — the fallback of `--ssh-key-file`. Empty means the installer generates a keypair of its own. |
-| `HERMES_USER` | The user that runs the agent. It may run `vmctl` as the runtime user through the sudoers rule. |
+| `AGENT_USER` | An existing local Linux account allowed to run `vmctl` as the runtime user through the sudoers rule. |
 | `VMCTL_USER` | The runtime user of `vmctl`. It owns the state, the locks, the logs and the secrets. |
 | `VMCTL_GROUP` | The group of the runtime user. |
 | `API_USER` | The account `govc` authenticates with on the ESXi host. |
@@ -143,11 +142,11 @@ apart, and `vmctl sync-check` reports the drift.
 | `SSH_PASS` | The password of the helper account. Empty means the installer generates one. |
 | `SSH_ROLE` | The role of the helper account: `Admin`, `ReadOnly` or `NoAccess`. |
 | `INSTALL_HELPER` | Whether the forced-command helper is installed on the ESXi host. |
-| `APP_DIR` | The application directory of the installation. |
-| `HERMES_IP` | The address of the vmctl host that reaches the ESXi host. It is written into the `from=` restriction of the `authorized_keys` of the helper account. Empty means the installer detects it. |
+| `APP_DIR` | Must be `/opt/vmctl`. The CLI uses this fixed runtime path. |
+| `VMCTL_HOST_IP` | Source address of the management host that reaches ESXi. It is written into the `from=` restriction of the helper account's `authorized_keys`. Empty means the installer detects it. |
 | `MAX_CPU`, `MAX_RAM_MB`, `MAX_DISK_GB`, `MAX_VMS_TOTAL`, `MAX_VMS_PER_REQUEST` | The limits of the installation. |
 | `VM_DISK_FORMAT` | The format of the cloned disk: `thin`, `zeroedthick` or `eagerzeroedthick`. |
-| `PROTECTED_VMS` | The names `vmctl delete` refuses to delete, comma-separated. |
+| `PROTECTED_VMS` | Optional comma-separated names that `vmctl delete` refuses to delete. Empty means no VM names are protected by default. |
 | `GOVC_INSECURE` | Whether `govc` skips the verification of the TLS certificate. |
 | `DRY_RUN` | Whether the installer reports instead of changing anything. |
 
