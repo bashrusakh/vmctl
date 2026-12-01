@@ -87,7 +87,7 @@ cd /opt/vmctl
 cp install.env.example install.env
 nano install.env
 
-# Keep APP_DIR=/opt/vmctl and set AGENT_USER to an existing local account.
+# Keep APP_DIR unchanged and set AGENT_USER to an existing local account.
 set -a
 . ./install.env
 set +a

@@ -38,7 +38,7 @@ def install_env(**overrides):
     env = {
         "ESXI_HOST": "esxi.example.test",
         "SSH_USER": "vmctl-ssh",
-        "APP_DIR": "/srv/hermes-vmctl",
+        "APP_DIR": "/opt/vmctl",
         "DEFAULT_DATASTORE": "datastore1",
         "DEFAULT_NETWORK": "VM Network",
         "VM_DISK_FORMAT": "zeroedthick",
@@ -307,7 +307,7 @@ def test_the_drift_error_keeps_the_reinstall_hint(vmctl, sandbox):
     assert message.startswith("install.env drift detected: ")
     assert "esxi.default_network" in message
     assert (
-        "Run: sudo scripts/install-full-stack.sh --env /opt/hermes-vmctl/install.env"
+        "Run: sudo scripts/install-full-stack.sh --env /opt/vmctl/install.env"
         in message
     )
 
