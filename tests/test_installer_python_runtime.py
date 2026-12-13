@@ -664,17 +664,13 @@ def test_the_readme_declares_the_runtime_minimum_without_a_version_badge():
     assert "Python 3.8+" not in text
 
 
-def test_the_ci_matrix_covers_the_supported_range():
-    """The workflow runs the suite on the whole supported range."""
+def test_ci_uses_one_current_python_release():
+    """The CI version is pinned; older patch releases are not separately tested."""
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    versions = workflow["jobs"]["pytest"]["strategy"]["matrix"]["python-version"]
-    assert "3.15" in versions
-    assert "3.15.2" in versions
-    # The matrix is a range and not a single entry.
-    assert len(versions) > 1
-    # The range starts at the declared baseline: an interpreter that the
-    # program refuses is not part of the matrix.
-    assert min(versions, key=lambda v: [int(p) for p in v.split(".")]) == "3.15"
+    job = workflow["jobs"]["pytest"]
+    assert "matrix" not in job.get("strategy", {})
+    setup = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/setup-python@"))
+    assert setup["with"]["python-version-file"] == ".python-version"
 
 
 def test_the_obsolete_comment_of_the_matrix_is_gone():
