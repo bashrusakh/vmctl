@@ -9,5 +9,5 @@
 # the install never has to build it from the source.
 #
 # Transitive dependencies (pluggy, iniconfig, packaging) come from pytest.
-pytest==9.1.0
+pytest==9.2.0
 PyYAML==6.0.4
