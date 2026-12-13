@@ -7,5 +7,5 @@
 # CI validates these pins against the current stable Python in .python-version.
 #
 # Transitive dependencies (pluggy, iniconfig, packaging) come from pytest.
-pytest==9.1.0
+pytest==9.2.0
 PyYAML==6.0.4
