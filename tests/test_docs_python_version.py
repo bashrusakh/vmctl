@@ -41,9 +41,11 @@ def test_operator_docs_state_the_actual_runtime_minimum(path):
     assert f"Python {minimum} or newer" in text or f"Python {minimum}+" in text
 
 
-def test_ci_matrix_starts_at_the_declared_minimum():
+def test_ci_pin_matches_the_declared_release_line():
     minimum = tuple(int(part) for part in _minimum().split("."))
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    versions = workflow["jobs"]["pytest"]["strategy"]["matrix"]["python-version"]
-    parsed = [tuple(int(part) for part in version.split(".")) for version in versions]
-    assert min(parsed) == minimum
+    setup = next(step for step in workflow["jobs"]["pytest"]["steps"] if step.get("uses", "").startswith("actions/setup-python@"))
+    assert setup["with"]["python-version-file"] == ".python-version"
+    version = tuple(int(part) for part in (ROOT / ".python-version").read_text().strip().split("."))
+    assert len(version) == 3
+    assert version[:2] == minimum, "Update the CLI, installer and docs baseline together with a new Python release line"

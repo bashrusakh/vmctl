@@ -16,7 +16,7 @@ The runtime base path is fixed at `/opt/vmctl` in `bin/vmctl`. The installer enf
 
 | Dependency | Use |
 | --- | --- |
-| Python 3.15 or newer | CLI runtime and tests. The minimum is declared in `bin/vmctl`. |
+| Python 3.15 or newer | CLI runtime and tests. The minimum is declared in `bin/vmctl`; CI tests only the current stable patch version pinned in `.python-version`. A new release line must update the CLI baseline, installer and docs together. |
 | PyYAML | Runtime configuration parser. |
 | `govc` | External vSphere CLI used by runtime operations and diagnostics. |
 | pytest | Test runner. |

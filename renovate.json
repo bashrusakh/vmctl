@@ -4,19 +4,5 @@
     "config:recommended"
   ],
   "automerge": false,
-  "prConcurrentLimit": 5,
-  "customManagers": [
-    {
-      "customType": "regex",
-      "managerFilePatterns": [
-        "/^\\.github\\/workflows\\/tests\\.yml$/"
-      ],
-      "matchStrings": [
-        "python-version:\\s*\\[\"\\d+\\.\\d+\",\\s*\"(?<currentValue>\\d+\\.\\d+\\.\\d+)\"\\]"
-      ],
-      "depNameTemplate": "python",
-      "datasourceTemplate": "python-version",
-      "versioningTemplate": "python"
-    }
-  ]
+  "prConcurrentLimit": 5
 }
