@@ -8,4 +8,4 @@
 #
 # Transitive dependencies (pluggy, iniconfig, packaging) come from pytest.
 pytest==9.2.0
-PyYAML==6.0.4
+PyYAML==6.0.5
