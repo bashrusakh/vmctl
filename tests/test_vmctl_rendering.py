@@ -39,6 +39,23 @@ def test_render_userdata_is_cloud_config_with_ssh_key(vmctl):
     assert any("vmtoolsd" in cmd for cmd in userdata["runcmd"])
 
 
+def test_render_userdata_carries_the_memory_tuning(vmctl):
+    text = vmctl.render_userdata("clouduser", "ssh-ed25519 AAAAKEY test@example")
+    userdata = yaml.safe_load(text.split("\n", 1)[1])
+
+    files = userdata["write_files"]
+    assert [f["path"] for f in files] == [vmctl.MEMORY_TUNING_PATH]
+    assert files[0]["permissions"] == "0755"
+    assert files[0]["content"] == vmctl.MEMORY_TUNING_SCRIPT
+
+    runcmd = userdata["runcmd"]
+    assert runcmd[0] == vmctl.MEMORY_TUNING_PATH
+    assert any("systemd-zram-setup@zram0.service" in cmd for cmd in runcmd)
+    # The tuning has to run before the marker the create waits for.
+    marker = next(i for i, cmd in enumerate(runcmd) if "guestinfo.vmctl.cloudinit_status ready" in cmd)
+    assert runcmd.index(vmctl.MEMORY_TUNING_PATH) < marker
+
+
 def test_render_vmx_minimal_sets_hardware_and_markers(vmctl):
     vmx = vmctl.render_vmx_minimal(
         "vm1", 4, 8192, "VM Network", "uuid-1", "inst-1", "2024-01-01T00:00:00Z", "rhel9-64"
