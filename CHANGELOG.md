@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.7 - 2026-12-25
+
 ### Added
 - Every VM created from a template is tuned for its disk once, at creation: `render_userdata()`
   carries the zram/zswap-off tuning script in `write_files`, runs it before the

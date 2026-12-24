@@ -49,10 +49,10 @@ Choose one deployment path:
 
 ### Quick start: full-stack installation
 
-The current published `v0.1.6` release asset retains the historical archive filename `hermes-vmctl-v0.1.6.tar.gz`. The installed application directory is `/opt/vmctl`; the archive filename does not determine the runtime path.
+The current published `v0.1.7` release asset retains the historical archive filename `hermes-vmctl-v0.1.7.tar.gz`. The installed application directory is `/opt/vmctl`; the archive filename does not determine the runtime path.
 
 ```bash
-curl -fL https://github.com/bashrusakh/vmctl/releases/download/v0.1.6/hermes-vmctl-v0.1.6.tar.gz \
+curl -fL https://github.com/bashrusakh/vmctl/releases/download/v0.1.7/hermes-vmctl-v0.1.7.tar.gz \
   -o /tmp/vmctl-release.tar.gz
 tar -xzf /tmp/vmctl-release.tar.gz -C /tmp
 
