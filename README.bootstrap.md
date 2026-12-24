@@ -17,10 +17,10 @@ The current CLI uses the fixed runtime directory `/opt/vmctl`. Keep `APP_DIR=/op
 
 ## Install
 
-Download the latest release archive from [GitHub Releases](https://github.com/bashrusakh/vmctl/releases/latest), extract it and place the release tree at `/opt/vmctl`. The latest published v0.1.6 asset has a historical filename; the installation path is independent of that name.
+Download the latest release archive from [GitHub Releases](https://github.com/bashrusakh/vmctl/releases/latest), extract it and place the release tree at `/opt/vmctl`. The latest published v0.1.7 asset has a historical filename; the installation path is independent of that name.
 
 ```bash
-curl -fL https://github.com/bashrusakh/vmctl/releases/download/v0.1.6/hermes-vmctl-v0.1.6.tar.gz \
+curl -fL https://github.com/bashrusakh/vmctl/releases/download/v0.1.7/hermes-vmctl-v0.1.7.tar.gz \
   -o /tmp/vmctl-release.tar.gz
 tar -xzf /tmp/vmctl-release.tar.gz -C /tmp
 

@@ -78,7 +78,7 @@ SECRETS_PATH = BASE / 'secrets' / 'esxi.env'
 STATE = BASE / 'state'
 LOCKS = BASE / 'locks'
 AUDIT = BASE / 'logs' / 'audit.log'
-VERSION = '0.1.6'
+VERSION = '0.1.7'
 VMCTL_OWNER = 'vmctl'
 LEGACY_OWNER = 'hermes'  # Read-only compatibility with markers written by older releases.
 
