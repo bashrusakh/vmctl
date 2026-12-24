@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Added
+- Every VM created from a template is tuned for its disk once, at creation: `render_userdata()`
+  carries the zram/zswap-off tuning script in `write_files`, runs it before the
+  `guestinfo.vmctl.cloudinit_status=ready` marker, and starts the zram unit with a daemon-reload
+  instead of a reboot - `zswap` is off by default on the AlmaLinux 10 kernel, so the tuning is live
+  without one.
 - A test suite for the repository, with the files that run it:
   - `tests/` holds the pytest suite. It needs no ESXi host, no credentials and no network access: the ESXi helper and govc are replaced by fakes that record the calls they received. The tests that need a live host are marked `integration` and are skipped unless `VMCTL_RUN_INTEGRATION=1` is set.
   - `pytest.ini` points pytest at `tests/` and declares the `integration` marker.

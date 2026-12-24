@@ -901,6 +901,138 @@ def render_metadata(instance_id, hostname):
     return yaml.safe_dump(md, sort_keys=False)
 
 
+# The memory tuning every vmctl guest gets once, from its own user-data:
+# zram swap plus the sysctl/fstab settings around it. It installs its
+# packages (zram-generator, grubby), so it belongs to the create and not to
+# the template. The script is run by cloud-init as root.
+MEMORY_TUNING_PATH = '/usr/local/sbin/vmctl-memory-tuning.sh'
+MEMORY_TUNING_SCRIPT = r'''#!/usr/bin/env bash
+set -euo pipefail
+
+# Проверяем права root.
+if [[ $EUID -ne 0 ]]; then
+    echo "Запустите скрипт через sudo."
+    exit 1
+fi
+
+# Устанавливаем необходимые штатные компоненты.
+dnf install -y zram-generator grubby
+
+# Сохраняем оригинальные конфигурации.
+# При повторном запуске резервные копии не перезаписываются.
+for file in \
+    /etc/fstab \
+    /etc/systemd/zram-generator.conf \
+    /etc/sysctl.d/99-vm-hdd.conf
+do
+    if [[ -f "$file" && ! -e "${file}.bak" ]]; then
+        cp -a "$file" "${file}.bak"
+    fi
+done
+
+# ============================================================
+# ZRAM — сжатая подкачка в оперативной памяти
+# ============================================================
+
+cat > /etc/systemd/zram-generator.conf <<'EOF'
+[zram0]
+
+# 50% физической RAM, но не более 8 ГиБ.
+# Физическая память выделяется по мере заполнения ZRAM.
+zram-size = min(ram / 2, 8192)
+
+# Высокая степень сжатия страниц памяти.
+compression-algorithm = zstd
+
+# Используем ZRAM раньше дисковой подкачки.
+swap-priority = 100
+EOF
+
+# ============================================================
+# ZSWAP — отключение дополнительного слоя сжатия
+# ============================================================
+
+grubby --update-kernel=ALL --args="zswap.enabled=0"
+
+# ============================================================
+# SWAP — дисковая подкачка
+# ============================================================
+
+# Сохраняем существующие swap-разделы и swap-файлы.
+# Устанавливаем приоритет 10, сохраняя остальные опции.
+# Активную подкачку не отключаем.
+
+sed -i -E '
+    /^[[:space:]]*#/b
+    /^[[:space:]]*\/dev\/zram[0-9]+[[:space:]]/b
+    /^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+swap[[:space:]]+/ {
+        s/([[:space:],])pri=-?[0-9]+,/\1/g
+        s/,pri=-?[0-9]+([[:space:]]|$)/\1/
+        s/([[:space:]])pri=-?[0-9]+([[:space:]]|$)/\1defaults\2/
+        s/^([[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+swap[[:space:]]+)([^[:space:]#]+)/\1\2,pri=10/
+    }
+' /etc/fstab
+
+# ============================================================
+# SYSCTL — управление памятью и записью на HDD
+# ============================================================
+
+cat > /etc/sysctl.d/99-vm-hdd.conf <<'EOF'
+# Баланс вытеснения анонимной памяти и файлового кэша.
+# Используем преимущества быстрой сжатой подкачки.
+vm.swappiness = 100
+
+# Отключаем опережающее чтение соседних страниц swap.
+# Оптимизация случайного доступа к ZRAM.
+vm.page-cluster = 0
+
+# Начинаем фоновую запись при накоплении 64 МиБ
+# незаписанных данных в файловом кэше.
+vm.dirty_background_bytes = 67108864
+
+# При накоплении 256 МиБ ограничиваем процессы записи.
+# Предотвращаем накопление нескольких гигабайт dirty pages
+# и их последующий массовый сброс на медленный HDD.
+vm.dirty_bytes = 268435456
+
+# Грязные страницы становятся кандидатами на запись
+# по достижении возраста 15 секунд.
+vm.dirty_expire_centisecs = 1500
+
+# Интервал пробуждения фоновых потоков записи — 5 секунд.
+vm.dirty_writeback_centisecs = 500
+
+# Штатная политика освобождения кэша inode и dentry.
+vm.vfs_cache_pressure = 100
+EOF
+
+# ============================================================
+# Проверка и применение
+# ============================================================
+
+findmnt --verify
+sysctl -p /etc/sysctl.d/99-vm-hdd.conf
+systemctl daemon-reload
+
+echo
+echo "Конфигурация ZRAM:"
+cat /etc/systemd/zram-generator.conf
+
+echo
+echo "Конфигурация дискового swap:"
+awk '!/^[[:space:]]*#/ && $3 == "swap"' /etc/fstab
+
+echo
+echo "Текущие параметры памяти:"
+free -h
+swapon --show
+
+echo
+echo "Настройка завершена."
+echo "Перезагрузите систему для применения всех изменений."
+'''
+
+
 def render_userdata(username, ssh_key):
     """Render the cloud-init user-data for a guest.
 
@@ -919,7 +1051,16 @@ def render_userdata(username, ssh_key):
         'disable_root': True,
         'growpart': {'mode': 'auto', 'devices': ['/'], 'ignore_growroot_disabled': False},
         'resize_rootfs': True,
+        'write_files': [{
+            'path': MEMORY_TUNING_PATH,
+            'permissions': '0755',
+            'content': MEMORY_TUNING_SCRIPT,
+        }],
         'runcmd': [
+            MEMORY_TUNING_PATH,
+            # zram-generator is a systemd generator: the unit exists only after
+            # a daemon-reload, so it is started here instead of at a reboot.
+            'systemctl daemon-reload && systemctl start systemd-zram-setup@zram0.service || true',
             'systemctl enable --now vmtoolsd || true',
             'vmware-rpctool "info-set guestinfo.vmctl.cloudinit_status ready" || true',
             'vmware-rpctool "info-set guestinfo.vmctl.cloudinit_done_at $(date -Iseconds)" || true'
